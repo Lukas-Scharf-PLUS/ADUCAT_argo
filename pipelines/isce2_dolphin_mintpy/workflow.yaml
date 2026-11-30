@@ -83,7 +83,7 @@ spec:
       # Attribute groups or single columns to leave out, separated by spaces.
       # Groups: position, geometry, water, mintpy_quality, phase_linking,
       # persistent_scatterers, mintpy_velocity, dem_error, model, model_coherence,
-      # displacement, displacement_std.
+      # displacement, displacement_crlb.
       - name: postprocess_exclude
         value: ""
       # "true": write every pixel, not only those in MintPy's final mask.

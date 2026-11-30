@@ -103,7 +103,7 @@ spec:
       # separated by spaces. Empty (default) writes all attributes.
       # Groups: position, geometry, phase_linking, persistent_scatterers,
       # quality_flags, dolphin_velocity, model, model_coherence, displacement,
-      # displacement_std. Example: "displacement_std persistent_scatterers row col".
+      # displacement_crlb. Example: "displacement_crlb persistent_scatterers row col".
       - name: postprocess_exclude
         value: ""
 

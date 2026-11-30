@@ -120,7 +120,7 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p start_date=2024-01-0
 
 # every pixel, not only MintPy's mask, and without the per-date standard deviations
 argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixels=true \
-    -p postprocess_exclude="displacement_std"
+    -p postprocess_exclude="displacement_crlb"
 ```
 
 - `platforms`: satellites to download, `all` (default) or e.g. `S1A`, `"S1C S1D"`.

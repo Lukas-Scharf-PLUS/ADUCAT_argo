@@ -143,7 +143,7 @@ argo submit pipelines/compass_dolphin/workflow.yaml -p start_date=2024-01-01 -p 
 
 # only S1A scenes, and a point file without the per-date standard deviations
 argo submit pipelines/compass_dolphin/workflow.yaml -p platforms=S1A \
-    -p postprocess_exclude="displacement_std persistent_scatterers"
+    -p postprocess_exclude="displacement_crlb persistent_scatterers"
 ```
 
 - `platforms`: satellites to download, `all` (default) or e.g. `S1A`, `"S1C S1D"`.
