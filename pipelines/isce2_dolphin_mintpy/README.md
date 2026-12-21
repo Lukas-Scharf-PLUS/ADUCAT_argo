@@ -165,3 +165,16 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   `processed/logs/versions.json` and in the point file's metadata.
 - **Clean-up and retries.** The volume is deleted with the workflow. A failed run is
   resubmitted from the start, including ISCE2. The uploaded outputs stay in the bucket.
+  One exception: a dolphin pod that Kubernetes kills for lack of memory (`OOMKilled`, exit
+  code 137) is started again, at most twice (`retryStrategy` of the dolphin step; needs Argo
+  3.2 or newer for `expression`). The volume still exists then, so dolphin continues
+  after its finished ministacks. When only the dolphin process is killed, not the whole
+  container, the pipeline restarts dolphin itself (`dolphin_run.max_restarts` in
+  `pipeline.yaml`, default 3). Both only help while phase linking runs; see the
+  isce2-dolphin-mintpy README, "3. dolphin", paragraph "Memory".
+- **Memory of dolphin.** Before dolphin starts, the pipeline estimates the memory peak of
+  phase linking and stops if it is above 80 % of the pod's limit, with a suggested
+  `block_shape`. dolphin's memory use is logged every 60 s to
+  `processed/logs/dolphin_memory.tsv` (uploaded with the logs). With this config
+  (strides 1 x 1, half window 20 x 5, 256 x 256 blocks) one block needs about 18 GB from
+  the 11th ministack on; 128 x 128 blocks would need about 5 GB.

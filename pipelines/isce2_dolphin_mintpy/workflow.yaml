@@ -11,7 +11,8 @@
 # - postprocess: one GeoParquet point file (mintpy_postprocessing).
 # isce, dolphin and mintpy are separate steps of the same image, so the log and
 # the uploaded output of each stage are separate. The volume is deleted with the
-# workflow: a failed run is resubmitted from the start.
+# workflow: a failed run is resubmitted from the start. Only a dolphin pod killed
+# for lack of memory is restarted within the run (retryStrategy of the dolphin step).
 #
 # All steps share one volume (ephemeral-workdir, mounted at /work):
 #
@@ -305,6 +306,15 @@ spec:
     # optional sub-pixel PS positions. The subpixel step reads the full-resolution SLCs
     # of the ISCE2 stack, which only exist on this volume, so it runs here and not later.
     - name: dolphin
+      # Memory: when the kernel kills only the dolphin process, the pipeline starts
+      # dolphin again itself (dolphin_run.max_restarts in pipeline.yaml). Kubernetes
+      # may instead kill the whole container (OOMKilled, exit code 137); then this
+      # restarts the pod, at most twice. dolphin continues after the ministacks that
+      # are finished on the volume. Other failures are not retried.
+      retryStrategy:
+        limit: "2"
+        retryPolicy: OnFailure
+        expression: "asInt(lastRetry.exitCode) == 137"
       outputs:
         artifacts:
           - name: dolphin
