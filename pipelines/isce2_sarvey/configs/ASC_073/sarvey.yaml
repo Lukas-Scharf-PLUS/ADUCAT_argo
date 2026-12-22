@@ -1,0 +1,103 @@
+# SARvey config of the isce2-sarvey Argo pipeline: Vienna centre, ascending track 73.
+#
+# The load, sarvey and export steps run the sarvey_pipeline image
+# (`python -m isce_sarvey run <this file> --steps ...`); all options are explained in
+# isce2-sarvey/config/example.yaml. AOI and SARvey settings are those of the server
+# config ADUCAT/isce2-sarvey/configs/sarvey_S1_073_ASC_centre.yaml (first
+# parametrisation, reasons below); only the paths and num_cores differ. The AOI is
+# the city-centre infrastructure box of the dolphin sweeps (~27 km^2, about
+# 470 x 1659 radar pixels), so the SARvey points can be compared with the dolphin
+# points directly.
+#
+# Every path is a path inside the containers. Upload this file to the bucket at the
+# key given by the workflow parameter `sarvey_config_key`.
+
+paths:
+  # The topsStack folder written by the isce step (paths.work_dir of isce.yaml + /isce).
+  # It is only read, never written.
+  isce_dir: /work/processed/isce
+  # One folder per AOI: inputs/ (slcStack.h5, geometryRadar.h5), isce_links/, logs/ and
+  # one subfolder per run_name. The folder name is the AOI name in the Parquet file name
+  # (S1_ASC_073_VV_<first>_<last>_vienna_centre_sarvey_<run_name>.parquet).
+  # Must be /work/processed/sarvey/<workflow parameter sarvey_aoi_name>.
+  work_dir: /work/processed/sarvey/vienna_centre
+
+# SARvey results go to <work_dir>/<run_name>/ (config.json, outputs/, logs/).
+# Must equal the workflow parameter sarvey_run_name.
+run_name: v1_twostep_sb
+
+aoi:
+  bbox: [48.178, 48.225, 16.335, 16.405]   # [S, N, W, E], same as aoi.bbox in isce.yaml
+  buffer_m: 200                            # margin around the box (meters)
+
+# SARvey steps: 0 preparation, 1 consistency check, 2 unwrapping, 3 filtering (APS),
+# 4 densification. [0, 4] = two-step workflow; [0, 2] = one-step workflow (small areas,
+# no APS filtering, set consistency_check.grid_size: 0).
+sarvey_steps: [0, 4]
+
+export:
+  # Shift each point by its estimated DEM error (height -> position along the look
+  # direction), like the subpixel step of isce2-dolphin-mintpy. Written as .gpkg next
+  # to the final time series file in outputs/.
+  correct_geolocation: true
+
+# Any option of SARvey's config.json, in SARvey's own sections. Options left out keep
+# SARvey's default; the complete list with explanations: `sarvey -p`, the defaults:
+# `sarvey -f defaults.json -g`. The run's full config is written to <run_dir>/config.json.
+# input_path, output_path and logfile_path are set by the pipeline. A time span shorter
+# than the download: preparation.start_date / end_date (YYYY-MM-DD).
+#
+# Why these values (first parametrisation; S1 = Sentinel-1):
+# - Two-step workflow (densification) with APS filtering: SARvey's default and what
+#   Piter et al. (2026, SARvey paper, Table 4) used for the larger S1 areas (dam,
+#   Hong Kong airport 6 x 4.5 km). The one-step (thinning-out) workflow is meant for
+#   small areas where the atmosphere is negligible (Miami, 0.7 x 3.3 km). In Vienna the
+#   summer troposphere differs by 10-20 mm between points 5-8 km apart (dolphin sweeps),
+#   so the atmosphere has to be estimated for anything bigger than a few km.
+# - Temporal + spatial unwrapping (1D+2D): used in every S1 case of the paper.
+# - Small-baseline network: robust for non-linear motion (thermal dilation of bridges,
+#   construction subsidence), unlike a star network, whose long-baseline interferograms
+#   alias such signals.
+# - Thresholds: p1 = 0.9 (SARvey default, high-quality first-order network), p2 = 0.8
+#   (the paper's value for most cases; also the temporal-coherence limit used for the
+#   dolphin results, so both point sets are comparable).
+# - DEM-error bound 50 m instead of 100 m: the ISCE2 DEM is a 10 m DSM with buildings,
+#   so residual heights are small; a narrower search avoids wrong maxima.
+# - Everything else: SARvey defaults.
+sarvey:
+  general:
+    # = the CPU limit of the sarvey step (15). (Server: 16 of 32.)
+    num_cores: 15
+    # Step 0 writes ifg_stack.h5 with every interferogram of every AOI pixel (here
+    # ~1100 interferograms for 2019-2026, ~7 GB) and holds one patch of it in memory.
+    # 1 patch fits the 40 Gi of the pod for this AOI; raise it for larger AOIs (all of
+    # Vienna, ~18 million pixels: ~165 GB, so at least 8 patches).
+    num_patches: 1
+    apply_temporal_unwrapping: true
+    spatial_unwrapping_method: puma
+  preparation:
+    ifg_network_type: sb
+    num_ifgs: 3
+    max_tbase: 100                   # days
+    filter_window_size: 9            # pixels, low-pass filter in the TPC estimation
+  consistency_check:
+    coherence_p1: 0.9
+    grid_size: 200                   # m, one first-order point per cell
+    num_nearest_neighbours: 30
+    velocity_bound: 0.1              # m/yr, search range of arc velocities
+    dem_error_bound: 50.0            # m
+    point_median_coherence: 0.6
+    arc_unwrapping_coherence: 0.6
+  filtering:
+    coherence_p2: 0.8
+    apply_aps_filtering: true
+    interpolation_method: kriging
+    grid_size: 1000                  # m, one APS point per cell
+    use_moving_points: true
+    max_temporal_autocorrelation: 0.3
+  densification:
+    num_connections_to_p1: 5
+    max_distance_to_p1: 2000         # m
+    velocity_bound: 0.15             # m/yr
+    dem_error_bound: 50.0            # m
+    arc_unwrapping_coherence: 0.5

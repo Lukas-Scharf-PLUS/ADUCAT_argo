@@ -1,0 +1,798 @@
+# Argo workflow: the isce2-sarvey InSAR chain from Sentinel-1 download to point file.
+#
+#   download-slc -> download-orbits -> isce -> load -> sarvey -> export
+#
+# - isce:    ISCE2 topsStack coregistration with ESD of the bursts covering the AOI.
+#            Runs the isce2-dolphin-mintpy image with `--steps isce` only (isce.yaml).
+# - load:    crop of the ISCE2 stack to the SARvey AOI with MiaplPy:
+#            inputs/slcStack.h5 and inputs/geometryRadar.h5.
+# - sarvey:  SARvey steps 0-4 (sarvey.yaml): interferogram network, first- and
+#            second-order points, unwrapping, APS filtering, densification.
+# - export:  the final points with their time series as GeoPackage and Parquet.
+# load, sarvey and export are separate steps of the sarvey_pipeline image (like
+# isce/dolphin/mintpy in the isce2-dolphin-mintpy workflow), so the log and the
+# uploaded output of each stage are separate. After a failure the workflow and its
+# volume are kept for 3 days (ttlStrategy, volumeClaimGC): RETRY in the Argo UI (or
+# `argo retry <name>`) runs the failed step and the ones after it again on the same
+# volume, so finished steps are not repeated. The load, sarvey and export steps load
+# sarvey.yaml from the bucket again when they start: after a config error, upload the
+# corrected file and RETRY, ISCE2 is not repeated. After a success, or 3 days after a
+# failure, the volume is deleted with the workflow.
+#
+# All steps share one volume (ephemeral-workdir, mounted at /work):
+#
+#   /work/input/      slc/, orbits/        downloaded by the first two steps
+#                     dem/, config/        loaded from the bucket as input artifacts
+#   /work/processed/  isce/, logs/         ISCE2 (paths.work_dir of isce.yaml)
+#                     sarvey/<aoi>/        paths.work_dir of sarvey.yaml: inputs/,
+#                                          isce_links/, logs/, <run_name>/
+#   /work/final/      S1_ASC_073_VV_<first>_<last>_<aoi>_sarvey_<run_name>.parquet
+#                     and the GeoPackage of the same points (names built from the data)
+#   /work/logs/       console logs of every step (argo_<step>.log), peak usage,
+#                     storage_report.txt/.json
+#   /work/tmp/        TMPDIR of the SARvey steps (not the container's small disk)
+#
+# Uploaded to <s3_output_prefix>/<workflow name>/: processed/logs (ISCE2),
+# processed/isce_config.yaml, processed/sarvey/<aoi>/inputs (the cropped stack, ~2.4 GB:
+# enough to run SARvey again elsewhere without ISCE2), processed/sarvey/<aoi>/logs,
+# processed/sarvey/<aoi>/<run_name> (config.json, outputs/ with all SARvey results and
+# figures, logs/), final/, logs/.
+# The SLCs, orbits and the ISCE2 stack (~2 GB per date here) are not uploaded.
+#
+# Submit with:  argo submit pipelines/isce2_sarvey/workflow.yaml
+# Other dates:  argo submit pipelines/isce2_sarvey/workflow.yaml -p start_date=... -p end_date=...
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: isce2-sarvey-
+spec:
+  entrypoint: main
+  # Storage report after every run, also after a failure (see storage-report).
+  onExit: storage-report
+  serviceAccountName: aducat
+  arguments:
+    parameters:
+      # --- SLC search (slc-downloader) ---
+      - name: orbit_state
+        value: ascending
+      - name: relative_orbit
+        value: "73"                    # must match slc_dir in isce.yaml
+      - name: instrument_mode
+        value: IW
+      # Satellites to download: "all" or a subset such as "S1A" or "S1C S1D".
+      # ISCE2's ESD corrects burst-boundary azimuth offsets, so mixed S1A/S1C
+      # stacks are less of a problem here than in the compass-dolphin pipeline.
+      - name: platforms
+        value: all
+      - name: start_date
+        value: "2019-01-01"
+      - name: end_date
+        value: "2026-11-01"
+      # WEST SOUTH EAST NORTH: the SARvey AOI of the configs plus its 200 m buffer,
+      # rounded outwards. For another AOI, change it together with aoi.bbox in
+      # isce.yaml and sarvey.yaml.
+      - name: slc_bbox
+        value: 16.33 48.17 16.41 48.23
+      # "bursts": only the bursts covering slc_bbox (here 2-3 bursts of IW1 per date
+      # instead of a ~8 GB complete product), complete products for dates without
+      # them. Needs the CDSE account (keys USERNAME and PASSWORD in the secret "cdse").
+      # "full": complete products only, with the S3 keys alone.
+      - name: slc_mode
+        value: bursts
+      - name: slc_max_threads
+        value: "4"                     # CDSE allows 4 connections per user
+      # Attempts per burst (and per file of a complete product). On 2026-12-21/22
+      # the burst service failed about half of all requests with HTTP 500 for many
+      # hours. With 3 attempts a third of the dates then fell back to the ~8 GB
+      # complete product, because a date needs all of its bursts. 8 attempts wait
+      # up to ~10 min per burst (5 s doubling to 300 s).
+      - name: slc_max_retries
+        value: "8"
+      # "true": if the inventory lists a date that fell back to a complete product
+      # or failed, the download step runs the downloader a second time with
+      # --replace_full_with_bursts. It reuses the burst zips of the first pass,
+      # fetches only the missing bursts, and deletes a complete product once the
+      # burst folders of its date are built; if the bursts fail again, the complete
+      # product stays. Failed dates are retried. No effect after a clean first
+      # pass. Needs an SLC_downloader image with that option; an older image skips
+      # the second pass with a warning.
+      - name: slc_second_pass
+        value: "false"
+
+      # --- inputs from the bucket (keys in the artifact repository bucket) ---
+      # The DEM is loaded as /work/input/dem/dem.tif whatever its key, so another
+      # DEM only needs another dem_key. Its height datum must match
+      # paths.dem_vertical_datum in isce.yaml. Default: the DEM of the ISCE2 stack of
+      # the SARvey server runs and of the best isce2-dolphin-mintpy run.
+      - name: dem_key
+        value: WP5_Infrastructure_and_Underground_Safety/DEM/vienna_bevdsm_cop30_ellipsoid_10m.tif
+      - name: isce_config_key
+        value: WP5_Infrastructure_and_Underground_Safety/argo_configs/isce2_sarvey/ASC_073/isce.yaml
+      - name: sarvey_config_key
+        value: WP5_Infrastructure_and_Underground_Safety/argo_configs/isce2_sarvey/ASC_073/sarvey.yaml
+
+      # --- SARvey folders (must match sarvey.yaml; the load step checks this) ---
+      # The upload paths are built from these two names, because Argo needs them
+      # before the steps run. sarvey_aoi_name: last folder of paths.work_dir
+      # (/work/processed/sarvey/<sarvey_aoi_name>); sarvey_run_name: run_name.
+      - name: sarvey_aoi_name
+        value: vienna_centre
+      - name: sarvey_run_name
+        value: v1_twostep_sb
+
+      # --- outputs ---
+      - name: s3_output_prefix
+        value: WP5_Infrastructure_and_Underground_Safety/ISCE2-SARVEY
+
+      # --- images ---
+      # `latest` follows every push to main (imagePullPolicy: Always). Pin
+      # sha-<commit> or version tags for reproducible runs.
+      - name: downloader_image
+        value: ghcr.io/lukas-scharf-plus/slc_downloader:latest
+      # ISCE2 comes from the isce2-dolphin-mintpy image (the sarvey_pipeline image
+      # has no ISCE2).
+      - name: isce_image
+        value: ghcr.io/lukas-scharf-plus/isce2-dolphin-mintpy:latest
+      - name: sarvey_image
+        value: ghcr.io/lukas-scharf-plus/sarvey_pipeline:latest
+
+  templates:
+    - name: main
+      dag:
+        tasks:
+          - name: download-slc
+            template: download-slc
+          - name: download-orbits
+            template: download-orbits
+            dependencies: [download-slc]
+          - name: isce
+            template: isce
+            dependencies: [download-orbits]
+          - name: load
+            template: load
+            dependencies: [isce]
+          - name: sarvey
+            template: sarvey
+            dependencies: [load]
+          - name: export
+            template: export
+            dependencies: [sarvey]
+
+    # Same download step as in the isce2-dolphin-mintpy workflow.
+    - name: download-slc
+      outputs:
+        artifacts:
+          - name: download-slc-log
+            path: /work/logs/download-slc.log
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/logs/download-slc.log"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.downloader_image}}"
+        # `command` replaces the image ENTRYPOINT; _entrypoint.sh activates the
+        # micromamba environment, so it has to stay in front of bash/python.
+        # bash gets the log file as $0 and the downloader command as "$@".
+        # The second pass (slc_second_pass) runs the same command with
+        # --replace_full_with_bursts; both passes go into the same log, and the
+        # step's exit code is that of the last pass that ran.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")"
+            {
+              "$@"; status=$?
+              if [ "$status" -ne 2 ] && [ "$SLC_SECOND_PASS" = true ] &&
+                 grep -qsE ',full \(fallback\),|,failed,' /work/input/slc/*/inventory/acquisitions.csv; then
+                echo "=== Second pass: bursts for the dates that fell back to complete products or failed ==="
+                "$@" --replace_full_with_bursts; second=$?
+                # The first pass ran with the same parameters and credentials, so exit 2
+                # here means an image without --replace_full_with_bursts: keep pass 1.
+                if [ "$second" -eq 2 ]; then
+                  echo "WARNING: the second pass did not start (exit 2); keeping the result of the first pass"
+                else
+                  status=$second
+                fi
+              fi
+              exit "$status"
+            } 2>&1 | tee "$0"
+        args:
+          - /work/logs/download-slc.log
+          - python
+          - src/download_slc.py
+          - --orbit_state
+          - "{{workflow.parameters.orbit_state}}"
+          - --relative_orbit
+          - "{{workflow.parameters.relative_orbit}}"
+          - --instrument_mode
+          - "{{workflow.parameters.instrument_mode}}"
+          - --platforms
+          - "{{workflow.parameters.platforms}}"
+          - --start_date
+          - "{{workflow.parameters.start_date}}"
+          - --end_date
+          - "{{workflow.parameters.end_date}}"
+          - --bbox
+          - "{{workflow.parameters.slc_bbox}}"
+          - --max_threads
+          - "{{workflow.parameters.slc_max_threads}}"
+          - --threads_per_file
+          - "1"
+          - --max_retries
+          - "{{workflow.parameters.slc_max_retries}}"
+          - --mode
+          - "{{workflow.parameters.slc_mode}}"
+          - --base_path
+          - /work/input/slc
+        env:
+          - name: SLC_SECOND_PASS
+            value: "{{workflow.parameters.slc_second_pass}}"
+          - name: cdse_S3_KEY
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_KEY}
+          - name: cdse_S3_SECRET
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_SECRET}
+          # CDSE login (email and password) for the burst download. optional:
+          # slc_mode=full also starts without these keys in the secret.
+          - name: CDSE_USERNAME
+            valueFrom:
+              secretKeyRef: {name: cdse, key: USERNAME, optional: true}
+          - name: CDSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: cdse, key: PASSWORD, optional: true}
+        resources:
+          requests: {cpu: "2", memory: 8Gi}
+          limits: {cpu: "4", memory: 8Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    - name: download-orbits
+      outputs:
+        artifacts:
+          - name: download-orbits-log
+            path: /work/logs/download-orbits.log
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/logs/download-orbits.log"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.downloader_image}}"
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - 'set -o pipefail; mkdir -p "$(dirname "$0")"; "$@" 2>&1 | tee "$0"'
+        args:
+          - /work/logs/download-orbits.log
+          - python
+          - src/download_orbits.py
+          - --safe_dir
+          - /work/input/slc
+          - --orbit_dir
+          - /work/input/orbits
+        env:
+          - name: cdse_S3_KEY
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_KEY}
+          - name: cdse_S3_SECRET
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_SECRET}
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {cpu: "2", memory: 2Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # ISCE2 topsStack coregistration (NESD) of the bursts covering the AOI, with the
+    # isce2-dolphin-mintpy image. Only its isce step runs: no crop, no water mask.
+    # Argo loads the input artifacts straight into the shared volume.
+    - name: isce
+      inputs:
+        artifacts:
+          - name: dem
+            path: /work/input/dem/dem.tif
+            s3: {key: "{{workflow.parameters.dem_key}}"}
+          - name: isce-config
+            path: /work/input/config/isce.yaml
+            s3: {key: "{{workflow.parameters.isce_config_key}}"}
+      outputs:
+        artifacts:
+          # ISCE2 per-command logs and versions.json. The ISCE2 stack itself
+          # (~2 GB per date) is not uploaded.
+          - name: isce-logs
+            path: /work/processed/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/logs"
+            archive:
+              none: {}
+          - name: isce-config-used
+            path: /work/processed/pipeline_config.yaml
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/isce_config.yaml"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.isce_image}}"
+        # Log wrapper plus peak tracking (same as in the isce2-dolphin-mintpy
+        # workflow): samples the volume usage every 60 s and keeps the maximum in
+        # $PEAK_FILE for the storage report.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")"
+            ( max=0
+              # On kill, also stop the running sleep instead of leaving it behind.
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            "$@" 2>&1 | tee "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_isce.bytes
+        args:
+          - /work/logs/argo_isce.log
+          - python
+          - -m
+          - isce_dolphin_mintpy
+          - run
+          - /work/input/config/isce.yaml
+          - --steps
+          - isce
+        resources:
+          # Same as the big steps of the isce2-dolphin-mintpy workflow.
+          # The cloud machine has 16 CPUs and 64 GB, but part of it is reserved: by the
+          # node's system pods, Argo's wait sidecar and other pods on the node (e.g. the
+          # Jupyter server). Pods requesting 15 CPUs / 56 Gi, then 14 CPUs / 52 Gi and
+          # 14 CPUs / 48 Gi stayed Pending ("Insufficient cpu", "Insufficient memory");
+          # tools/memory_probe.yaml found that 40 Gi fits and 42 Gi does not
+          # (2026-12-22, run it again if the node or what runs on it changes). Hence:
+          # - CPU: request 14, limit 15. The threads in isce.yaml (num_proc x
+          #   omp_threads = 5 x 3 = 15) may use all 15; above the limit a pod is only
+          #   slowed down, never killed.
+          # - Memory: request = limit = 40 Gi. Kubernetes reserves it, so the pod is not
+          #   evicted first when the node runs short of memory; above the limit it is
+          #   OOMKilled.
+          # If a pod still stays Pending, lower the request that the message names
+          # (in isce and sarvey), or check what else runs on the node.
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # Crop of the ISCE2 stack to the SARvey AOI: MiaplPy writes inputs/slcStack.h5 and
+    # inputs/geometryRadar.h5 (skipped if they exist for this AOI and these dates).
+    - name: load
+      inputs:
+        artifacts:
+          - name: sarvey-config
+            path: /work/input/config/sarvey.yaml
+            s3: {key: "{{workflow.parameters.sarvey_config_key}}"}
+      outputs:
+        artifacts:
+          # The cropped stack (~2.4 GB for the Vienna centre and 2019-2026):
+          # enough to run SARvey again elsewhere without ISCE2.
+          - name: sarvey-inputs
+            path: "/work/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/inputs"
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/inputs"
+            archive:
+              none: {}
+          # miaplpy_load.log. Not uploaded: isce_links/, symlinks into the ISCE2 stack.
+          - name: load-logs
+            path: "/work/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/logs"
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/logs"
+            archive:
+              none: {}
+          - name: miaplpy-load-cfg
+            path: "/work/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/miaplpy_load.cfg"
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/miaplpy_load.cfg"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.sarvey_image}}"
+        # Same log wrapper and peak tracking as the isce step. Before that, a check
+        # that sarvey.yaml writes to the folders this workflow uploads
+        # (sarvey_aoi_name, sarvey_run_name); otherwise it stops with exit code 2.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            python - <<'PY' 2>&1 | tee "$0" || exit 2
+            import os
+            import sys
+            import yaml
+            config = yaml.safe_load(open(os.environ["SARVEY_CONFIG"]))
+            work_dir = os.path.normpath(str((config.get("paths") or {}).get("work_dir")))
+            run_name = str(config.get("run_name", "default"))
+            expected_work_dir = "/work/processed/sarvey/" + os.environ["SARVEY_AOI_NAME"]
+            expected_run_name = os.environ["SARVEY_RUN_NAME"]
+            if work_dir != expected_work_dir or run_name != expected_run_name:
+                sys.exit(f"sarvey.yaml has paths.work_dir {work_dir} and run_name {run_name}; "
+                         f"the workflow uploads {expected_work_dir} and run {expected_run_name}. "
+                         "Set the workflow parameters sarvey_aoi_name and sarvey_run_name to match.")
+            print(f"sarvey.yaml: work_dir {work_dir}, run_name {run_name}")
+            PY
+            ( max=0
+              # On kill, also stop the running sleep instead of leaving it behind.
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            "$@" 2>&1 | tee -a "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_load.bytes
+          - name: TMPDIR
+            value: /work/tmp
+          - name: SARVEY_CONFIG
+            value: /work/input/config/sarvey.yaml
+          - name: SARVEY_AOI_NAME
+            value: "{{workflow.parameters.sarvey_aoi_name}}"
+          - name: SARVEY_RUN_NAME
+            value: "{{workflow.parameters.sarvey_run_name}}"
+        args:
+          - /work/logs/argo_load.log
+          - python
+          - -m
+          - isce_sarvey
+          - run
+          - /work/input/config/sarvey.yaml
+          - --steps
+          - load
+        resources:
+          # MiaplPy reads and writes one date at a time; it needs neither many CPUs
+          # nor much memory.
+          requests: {cpu: "2", memory: 16Gi}
+          limits: {cpu: "4", memory: 16Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # SARvey steps 0-4 (sarvey_steps in sarvey.yaml) on the cropped stack.
+    - name: sarvey
+      inputs:
+        artifacts:
+          - name: sarvey-config
+            path: /work/input/config/sarvey.yaml
+            s3: {key: "{{workflow.parameters.sarvey_config_key}}"}
+      outputs:
+        artifacts:
+          # The whole run folder: config.json (all SARvey options), outputs/ (all
+          # SARvey files and figures, including ifg_stack.h5 with every interferogram,
+          # ~7 GB, needed to run steps 1-4 again elsewhere) and logs/.
+          - name: sarvey-run
+            path: "/work/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/{{workflow.parameters.sarvey_run_name}}"
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/{{workflow.parameters.sarvey_run_name}}"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.sarvey_image}}"
+        # Same log wrapper and peak tracking as the isce step.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            ( max=0
+              # On kill, also stop the running sleep instead of leaving it behind.
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            "$@" 2>&1 | tee "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_sarvey.bytes
+          - name: TMPDIR
+            value: /work/tmp
+        args:
+          - /work/logs/argo_sarvey.log
+          - python
+          - -m
+          - isce_sarvey
+          - run
+          - /work/input/config/sarvey.yaml
+          - --steps
+          - sarvey
+        resources:
+          # Same as the isce step (see there): sarvey.general.num_cores in sarvey.yaml
+          # = 15. Step 0 holds one patch of the interferogram stack in memory
+          # (sarvey.general.num_patches): ~7 GB for the Vienna centre, 2019-2026.
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # The final points with their time series: sarvey_export writes the GeoPackage,
+    # the pipeline the Parquet file (same metadata layout as the dolphin point files).
+    # Both are copied to /work/final.
+    - name: export
+      inputs:
+        artifacts:
+          - name: sarvey-config
+            path: /work/input/config/sarvey.yaml
+            s3: {key: "{{workflow.parameters.sarvey_config_key}}"}
+      outputs:
+        artifacts:
+          - name: points
+            path: /work/final
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/final"
+            archive:
+              none: {}
+          # The run's logs again, now with the export logs and versions.json.
+          - name: logs-after-export
+            path: "/work/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/{{workflow.parameters.sarvey_run_name}}/logs"
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/sarvey/{{workflow.parameters.sarvey_aoi_name}}/{{workflow.parameters.sarvey_run_name}}/logs"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.sarvey_image}}"
+        # Log wrapper; after a successful export, the .parquet and .gpkg files of the
+        # run's outputs/ are copied to /work/final.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$TMPDIR" /work/final
+            "$@" 2>&1 | tee "$0" || exit
+            outputs="/work/processed/sarvey/$SARVEY_AOI_NAME/$SARVEY_RUN_NAME/outputs"
+            cp -v "$outputs"/*.parquet "$outputs"/*.gpkg /work/final/ 2>&1 | tee -a "$0"
+        env:
+          - name: TMPDIR
+            value: /work/tmp
+          - name: SARVEY_AOI_NAME
+            value: "{{workflow.parameters.sarvey_aoi_name}}"
+          - name: SARVEY_RUN_NAME
+            value: "{{workflow.parameters.sarvey_run_name}}"
+        args:
+          - /work/logs/argo_export.log
+          - python
+          - -m
+          - isce_sarvey
+          - run
+          - /work/input/config/sarvey.yaml
+          - --steps
+          - export
+        resources:
+          # Like the postprocess step of the isce2-dolphin-mintpy workflow.
+          requests: {cpu: "2", memory: 16Gi}
+          limits: {cpu: "4", memory: 16Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # Exit handler (spec.onExit): runs after the DAG, also when a step failed.
+    # Measures the disk use of every folder on the shared volume (ISCE2's
+    # subfolders show where the space goes) and writes
+    # logs/storage_report.txt and .json (also printed to the pod log).
+    # Uses the downloader image only because it has Python, du and df.
+    - name: storage-report
+      outputs:
+        artifacts:
+          # All of /work/logs: the storage report and the console log of every step
+          # (argo_<step>.log), which stay readable after the workflow is deleted.
+          - name: step-logs
+            path: /work/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/logs"
+            archive:
+              none: {}
+      script:
+        image: "{{workflow.parameters.downloader_image}}"
+        command: [/usr/local/bin/_entrypoint.sh, python]
+        env:
+          - name: WORKFLOW_NAME
+            value: "{{workflow.name}}"
+          - name: WORKFLOW_STATUS
+            value: "{{workflow.status}}"
+        source: |
+          """Storage report: disk use of the inputs, ISCE2, the SARvey folders and the final output."""
+          import datetime
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          WORK = Path("/work")
+          LOG_DIR = WORK / "logs"
+          BYTES_PER_GB = 1e9
+          INPUT_FOLDERS = ("slc", "orbits", "dem", "config")
+          PROCESSED_FOLDERS = ("isce", "logs", "sarvey")
+          PEAK_STEPS = ("isce", "load", "sarvey")
+
+
+          def disk_use(path):
+              """Bytes used by a file or folder (du; symlinks are not followed), or None if it does not exist."""
+              if not path.exists():
+                  return None
+              result = subprocess.run(["du", "-sb", str(path)], capture_output=True, text=True)
+              return int(result.stdout.split()[0]) if result.stdout else None
+
+
+          def read_peak(step):
+              """Peak volume usage recorded by a step's wrapper, or None."""
+              try:
+                  return int((LOG_DIR / f"peak_{step}.bytes").read_text().strip())
+              except (OSError, ValueError):
+                  return None
+
+
+          def children(path, want_dirs):
+              """Sorted subfolders (want_dirs=True) or files of a folder."""
+              if not path.is_dir():
+                  return []
+              return sorted(p for p in path.iterdir() if p.is_dir() == want_dirs and not p.is_symlink())
+
+
+          def gb(value):
+              return "-" if value is None else f"{value / BYTES_PER_GB:9.2f} GB"
+
+
+          # (key in the JSON, label in the text report, path, note)
+          entries = []
+          slc_dir = WORK / "input" / "slc"
+          safe_count = len(list(slc_dir.glob("*.SAFE"))) + len(list(slc_dir.glob("*/*.SAFE")))
+          for name in INPUT_FOLDERS:
+              note = f"{safe_count} SAFE" if name == "slc" else ""
+              entries.append((f"input/{name}", f"input/{name}", WORK / "input" / name, note))
+          for step in PROCESSED_FOLDERS:
+              step_dir = WORK / "processed" / step
+              entries.append((f"processed/{step}", f"processed/{step}", step_dir, ""))
+              for sub in children(step_dir, want_dirs=True):
+                  entries.append((f"processed/{step}/{sub.name}", f"  {sub.name}", sub, ""))
+                  # SARvey: one folder per AOI; show its inputs/, logs/ and runs too.
+                  if step == "sarvey":
+                      for run in children(sub, want_dirs=True):
+                          entries.append((f"processed/{step}/{sub.name}/{run.name}", f"    {run.name}", run, ""))
+          entries.append(("final", "final", WORK / "final", ""))
+          for file in children(WORK / "final", want_dirs=False):
+              entries.append((f"final/{file.name}", f"  {file.name}", file, ""))
+
+          sizes = {key: disk_use(path) for key, _, path, _ in entries}
+          peaks = {step: read_peak(step) for step in PEAK_STEPS}
+          volume = shutil.disk_usage(WORK)
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          workflow = os.environ.get("WORKFLOW_NAME", "")
+          status = os.environ.get("WORKFLOW_STATUS", "")
+
+          lines = [f"Storage report  {workflow}  status: {status}  ({now})", ""]
+          for key, label, _, note in entries:
+              lines.append(f"{label:<34}{gb(sizes[key])}   {note}".rstrip())
+          lines += ["", "Peak volume usage while the step ran (sampled every 60 s):"]
+          for step in PEAK_STEPS:
+              lines.append(f"  {step:<32}{gb(peaks[step])}")
+          lines += [
+              "",
+              f"{'volume used / size':<34}{gb(volume.used)} / {volume.total / BYTES_PER_GB:.0f} GB",
+          ]
+          report = "\n".join(lines)
+          print(report)
+
+          LOG_DIR.mkdir(parents=True, exist_ok=True)
+          (LOG_DIR / "storage_report.txt").write_text(report + "\n")
+          (LOG_DIR / "storage_report.json").write_text(json.dumps({
+              "workflow": workflow,
+              "status": status,
+              "created_utc": now,
+              "sizes_bytes": sizes,
+              "peak_volume_used_bytes": peaks,
+              "volume_bytes": {"used": volume.used, "total": volume.total},
+          }, indent=2) + "\n")
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {cpu: "2", memory: 2Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+  # All three images run as the non-root user "mambauser" (UID/GID 57439);
+  # fsGroup makes the volume writable for that user.
+  securityContext:
+    runAsUser: 57439
+    runAsGroup: 57439
+    fsGroup: 57439
+    runAsNonRoot: true
+
+  volumeClaimTemplates:
+    - metadata:
+        name: ephemeral-workdir
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            # For the Vienna centre (bursts 1-2 of IW1) and 2019-2026 (~380 dates),
+            # scaled from the full-Vienna stack (6 bursts, 6.5 GB per date): ISCE2
+            # ~2.2 GB per date (~830 GB), bursts ~0.3 GB per date (~110 GB), SARvey
+            # ~10 GB. ~1 TB in total; the rest is room for dates that fall back to
+            # ~8 GB complete products. The storage report shows the real numbers.
+            storage: 2500Gi
+        storageClassName: csi-disk
+
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: node_group
+                operator: In
+                values: [usera]
+  tolerations:
+    - key: hub.jupyter.org_dedicated
+      operator: Equal
+      value: usera
+      effect: NoSchedule
+
+  # Delete the workflow 5 minutes after success. Keep a failed one, its pods (logs)
+  # and its volume for 3 days, so it can be resumed with RETRY: the volume is named
+  # after the workflow, and a retry finds it again ("pvc already exists. Workflow is
+  # re-trying" in the controller log) and continues on the same data. Deleting the
+  # workflow (by hand or after the 3 days) also deletes the volume, because the
+  # workflow owns it. Until then the whole disk (`storage` above) is kept, and paid for.
+  ttlStrategy:
+    secondsAfterSuccess: 300
+    secondsAfterFailure: 259200    # 3 days
+  podGC:
+    strategy: OnWorkflowSuccess
+  # Default (OnWorkflowCompletion) deletes the volume as soon as the workflow ends,
+  # also after a failure; then RETRY would start on a new, empty volume.
+  volumeClaimGC:
+    strategy: OnWorkflowSuccess

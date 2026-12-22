@@ -9,10 +9,11 @@ Docker image. This repository contains no Python code, only YAML.
 | --- | --- | --- |
 | compass-dolphin | download → COMPASS (geocoded GSLCs) → dolphin → point file | [`pipelines/compass_dolphin`](pipelines/compass_dolphin/README.md) |
 | isce2-dolphin-mintpy | download → ISCE2 (radar coordinates, ESD) → dolphin → MintPy → point file | [`pipelines/isce2_dolphin_mintpy`](pipelines/isce2_dolphin_mintpy/README.md) |
+| isce2-sarvey | download → ISCE2 (radar coordinates, ESD) → MiaplPy load → SARvey → point file | [`pipelines/isce2_sarvey`](pipelines/isce2_sarvey/README.md) |
 
-Both pipelines share the downloader, the DEM (`cop_dem.tif`, WGS84 ellipsoid heights)
-and the water mask, and write point files with the same name pattern and metadata
-layout, so their results can be compared directly.
+The pipelines share the downloader and write point files with the same metadata
+layout, so their results can be compared directly. isce2-sarvey runs its ISCE2 step
+with the isce2-dolphin-mintpy image and the same ISCE2 settings.
 
 ## Project structure
 
@@ -23,9 +24,13 @@ aducat_argo/
 │   │   ├── workflow.yaml          the Argo workflow
 │   │   ├── configs/ASC_073/       compass.yaml, dolphin.yaml
 │   │   └── README.md
-│   └── isce2_dolphin_mintpy/
+│   ├── isce2_dolphin_mintpy/
+│   │   ├── workflow.yaml          the Argo workflow
+│   │   ├── configs/ASC_073/       pipeline.yaml
+│   │   └── README.md
+│   └── isce2_sarvey/
 │       ├── workflow.yaml          the Argo workflow
-│       ├── configs/ASC_073/       pipeline.yaml
+│       ├── configs/ASC_073/       isce.yaml, sarvey.yaml
 │       └── README.md
 └── README.md
 ```
@@ -59,5 +64,7 @@ config again after every change, as described in each pipeline's README.
   two-factor authentication. Without these two keys, use `slc_mode=full`.
 - All images run as the non-root user `mambauser` (UID/GID 57439). The workflows'
   `securityContext` with `fsGroup: 57439` makes the shared volume writable.
-- Successful workflows are deleted after 5 minutes and failed ones after 2 hours
-  (`ttlStrategy`). The uploaded outputs stay in the bucket.
+- Successful workflows are deleted after 5 minutes (`ttlStrategy`). Failed ones are
+  deleted after 2 hours (compass-dolphin) or kept with their volume for 3 days
+  (isce2-dolphin-mintpy, isce2-sarvey), so they can be resumed with RETRY. The uploaded
+  outputs stay in the bucket.
