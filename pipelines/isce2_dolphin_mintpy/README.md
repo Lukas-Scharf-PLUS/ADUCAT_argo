@@ -177,12 +177,15 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   `mintpy.reference.date` must be a date of the processed period. The isce step checks
   this before ISCE2 starts. Figures of every MintPy step are in `processed/mintpy/pic/`.
 - **Resources.** isce, dolphin and mintpy use 15 CPUs, the maximum of the cloud machine.
-  isce and dolphin request 32 GiB (limit 56 GiB), mintpy 16 GiB (limit 32 GiB). The
+  isce, dolphin and mintpy get 56 GiB. Every step requests the memory of its limit,
+  and the three big steps also their CPUs: Kubernetes reserves both, so a pod is not the
+  first to be evicted when the node runs short of memory (the limit stays the hard cap). The
   config matches the 15 CPUs: `isce.num_proc × isce.omp_threads` = 5 × 3,
   `dolphin.worker_settings.threads_per_worker` and
   `dolphin.unwrap_options.whirlwind_options.num_threads` = 15 (3 unwraps share them),
-  `mintpy.compute.numWorker` = 15. If a pod stays Pending with "Insufficient cpu", the
-  node has slightly less than 15 CPUs free: lower that step's cpu request (e.g. to 14).
+  `mintpy.compute.numWorker` = 15. If a pod stays Pending with "Insufficient cpu" or
+  "Insufficient memory", the node has slightly less free: lower that step's request
+  (e.g. cpu 14).
 - **dolphin options.** The `dolphin` section of `pipeline.yaml` uses dolphin's own config
   structure, and every dolphin option can be set there. The isce2-dolphin-minpty file
   `config/dolphin_options_reference.yaml` lists them all. Unwrapping uses whirlwind

@@ -238,7 +238,7 @@ spec:
             valueFrom:
               secretKeyRef: {name: cdse, key: PASSWORD, optional: true}
         resources:
-          requests: {cpu: "2", memory: 4Gi}
+          requests: {cpu: "2", memory: 8Gi}
           limits: {cpu: "4", memory: 8Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -277,7 +277,7 @@ spec:
             valueFrom:
               secretKeyRef: {name: cdse, key: S3_SECRET}
         resources:
-          requests: {cpu: "1", memory: 1Gi}
+          requests: {cpu: "1", memory: 2Gi}
           limits: {cpu: "2", memory: 2Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -359,9 +359,13 @@ spec:
           - crop
         resources:
           # 15 CPUs = the maximum of the cloud machine; num_proc x omp_threads in the
-          # pipeline config = 5 x 3 = 15. If the pod stays Pending with "Insufficient cpu",
-          # the node has slightly less free: lower the cpu request (e.g. to "14").
-          requests: {cpu: "15", memory: 32Gi}
+          # pipeline config = 5 x 3 = 15. Every step requests what its limit allows
+          # (CPU of the big steps and memory of all steps): Kubernetes reserves it, so the
+          # pod is not evicted first when the node runs short of memory. The limit stays
+          # the hard cap (OOMKilled above it). If a pod stays Pending with "Insufficient
+          # cpu" or "Insufficient memory", the node has slightly less free: lower that
+          # request (e.g. cpu "14").
+          requests: {cpu: "15", memory: 56Gi}
           limits: {cpu: "15", memory: 56Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -450,7 +454,7 @@ spec:
           # 15 CPUs = the maximum of the cloud machine; threads_per_worker and
           # whirlwind_options.num_threads in the pipeline config = 15 (see the isce step
           # if the pod stays Pending).
-          requests: {cpu: "15", memory: 32Gi}
+          requests: {cpu: "15", memory: 56Gi}
           limits: {cpu: "15", memory: 56Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -539,8 +543,8 @@ spec:
         resources:
           # 15 CPUs = the maximum of the cloud machine; mintpy.compute.numWorker in the
           # pipeline config = 15 (see the isce step if the pod stays Pending).
-          requests: {cpu: "15", memory: 16Gi}
-          limits: {cpu: "15", memory: 32Gi}
+          requests: {cpu: "15", memory: 56Gi}
+          limits: {cpu: "15", memory: 56Gi}
         volumeMounts:
           - name: ephemeral-workdir
             mountPath: /work
@@ -605,7 +609,7 @@ spec:
           - --area-name
           - "{{workflow.parameters.area_name}}"
         resources:
-          requests: {cpu: "2", memory: 8Gi}
+          requests: {cpu: "2", memory: 16Gi}
           limits: {cpu: "4", memory: 16Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -733,7 +737,7 @@ spec:
               "volume_bytes": {"used": volume.used, "total": volume.total},
           }, indent=2) + "\n")
         resources:
-          requests: {cpu: "1", memory: 1Gi}
+          requests: {cpu: "1", memory: 2Gi}
           limits: {cpu: "2", memory: 2Gi}
         volumeMounts:
           - name: ephemeral-workdir

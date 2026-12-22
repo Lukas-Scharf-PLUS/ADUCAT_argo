@@ -140,7 +140,7 @@ mintpy:
   mintpy.compute.cluster: local
   # The CPUs of the mintpy pod (15). Not "all": that counts the cores of the whole node.
   mintpy.compute.numWorker: 15
-  mintpy.compute.maxMemory: 16               # GB; the mintpy pod requests 16 GiB (limit 32 GiB); server: 64
+  mintpy.compute.maxMemory: 40               # GB, for MintPy's block size; the mintpy pod has 56 GiB (room for MintPy going over it); server: 64
   ## reference_point: Radetzkyplatz
   mintpy.reference.lalo: 48.2101, 16.3883
   ## correct_troposphere
