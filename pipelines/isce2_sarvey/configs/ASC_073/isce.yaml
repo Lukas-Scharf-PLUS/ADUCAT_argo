@@ -34,7 +34,7 @@ aoi:
   # these are bursts 1 and 2 of IW1, a third of the 6 bursts of all of Vienna. For
   # a larger SARvey AOI, enlarge this box (and the workflow's slc_bbox) as well.
   bbox: [48.178, 48.225, 16.335, 16.405]
-  buffer_m: 200
+  buffer_m: 50
 
 isce:
   reference_date: null           # null: first date of the stack

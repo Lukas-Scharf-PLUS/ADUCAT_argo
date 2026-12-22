@@ -28,7 +28,7 @@ run_name: v1_twostep_sb
 
 aoi:
   bbox: [48.178, 48.225, 16.335, 16.405]   # [S, N, W, E], same as aoi.bbox in isce.yaml
-  buffer_m: 200                            # margin around the box (meters)
+  buffer_m: 50                             # margin around the box (meters)
 
 # SARvey steps: 0 preparation, 1 consistency check, 2 unwrapping, 3 filtering (APS),
 # 4 densification. [0, 4] = two-step workflow; [0, 2] = one-step workflow (small areas,
@@ -59,8 +59,12 @@ export:
 #   construction subsidence), unlike a star network, whose long-baseline interferograms
 #   alias such signals.
 # - Thresholds: p1 = 0.9 (SARvey default, high-quality first-order network), p2 = 0.8
-#   (the paper's value for most cases; also the temporal-coherence limit used for the
-#   dolphin results, so both point sets are comparable).
+#   (SARvey default and the paper's value for most cases; also the temporal-coherence
+#   limit used for the dolphin results, so both point sets are comparable). A lower p2
+#   gives more, noisier points (share of pixels selected on the server test AOI:
+#   0.8: 14 %, 0.7: 25 %, 0.6: 36 %, 0.5: 47 %). Steps 3-4 hold every selected point in
+#   memory at once (num_patches only splits step 0), so memory and run time grow with
+#   that share and with the AOI: all of Vienna does not fit into the 40 Gi of the pod.
 # - DEM-error bound 50 m instead of 100 m: the ISCE2 DEM is a 10 m DSM with buildings,
 #   so residual heights are small; a narrower search avoids wrong maxima.
 # - Everything else: SARvey defaults.
@@ -70,8 +74,10 @@ sarvey:
     num_cores: 15
     # Step 0 writes ifg_stack.h5 with every interferogram of every AOI pixel (here
     # ~1100 interferograms for 2019-2026, ~7 GB) and holds one patch of it in memory.
-    # 1 patch fits the 40 Gi of the pod for this AOI; raise it for larger AOIs (all of
-    # Vienna, ~18 million pixels: ~165 GB, so at least 8 patches).
+    # 1 patch fits the 40 Gi of the pod for this AOI. More patches only help step 0:
+    # steps 3-4 hold all selected points at once (~2 GB in step 3 for 84,000 points x
+    # 620 interferograms, measured on the server test AOI), so all of Vienna (~18
+    # million pixels, ~2 million points with p2 = 0.8) does not fit, whatever num_patches.
     num_patches: 1
     apply_temporal_unwrapping: true
     spatial_unwrapping_method: puma

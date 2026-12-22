@@ -68,7 +68,7 @@ spec:
         value: "2019-01-01"
       - name: end_date
         value: "2026-11-01"
-      # WEST SOUTH EAST NORTH: the SARvey AOI of the configs plus its 200 m buffer,
+      # WEST SOUTH EAST NORTH: the SARvey AOI of the configs plus its 50 m buffer,
       # rounded outwards. For another AOI, change it together with aoi.bbox in
       # isce.yaml and sarvey.yaml.
       - name: slc_bbox
@@ -546,6 +546,8 @@ spec:
           # Same as the isce step (see there): sarvey.general.num_cores in sarvey.yaml
           # = 15. Step 0 holds one patch of the interferogram stack in memory
           # (sarvey.general.num_patches): ~7 GB for the Vienna centre, 2019-2026.
+          # Steps 3-4 hold all second-order points at once (see the README, "Memory
+          # of SARvey"): the reason why the AOI cannot be all of Vienna.
           requests: {cpu: "14", memory: 40Gi}
           limits: {cpu: "15", memory: 40Gi}
         volumeMounts:

@@ -63,7 +63,7 @@ All steps share one volume, mounted at `/work`:
 │       └── <sarvey_run_name>/  config.json, outputs/ (all SARvey files and figures), logs/ -> output artifact
 ├── final/
 │   ├── S1_ASC_073_VV_<first>_<last>_<sarvey_aoi_name>_sarvey_<sarvey_run_name>.parquet -> output artifact
-│   └── p2_coh80_ts.gpkg  (name from SARvey's final time series file)
+│   └── p2_coh<XX>_ts.gpkg  (name from SARvey's final time series file, XX = 100 × coherence_p2)
 ├── tmp/                  TMPDIR of the SARvey steps
 └── logs/                 argo_<step>.log, peaks, storage_report.txt/.json -> output artifact
 ```
@@ -134,7 +134,7 @@ The parameters `platforms`, `slc_mode`, `slc_max_threads`, `slc_max_retries` and
 `slc_second_pass` work as in the isce2-dolphin-mintpy pipeline (see its README).
 Specific to this pipeline:
 
-- `slc_bbox`: the SARvey AOI plus its 200 m buffer, rounded outwards
+- `slc_bbox`: the SARvey AOI plus its 50 m buffer, rounded outwards
   (`16.33 48.17 16.41 48.23`, WEST SOUTH EAST NORTH).
 - `sarvey_aoi_name` and `sarvey_run_name` must match `paths.work_dir`
   (`/work/processed/sarvey/<sarvey_aoi_name>`) and `run_name` in `sarvey.yaml`. Argo needs
@@ -150,7 +150,7 @@ Specific to this pipeline:
   three places: `aoi.bbox` of `isce.yaml` (ISCE2 processes only the bursts overlapping it,
   here bursts 1 and 2 of IW1, a third of the 6 bursts of all of Vienna), `aoi.bbox` of
   `sarvey.yaml` (the crop) and `slc_bbox` of the workflow (the download). Change all three
-  together. For a larger AOI, also see `num_patches` below.
+  together. For a larger AOI, see "Memory of SARvey" below: all of Vienna does not fit.
 - **SARvey options** are those of the server config `sarvey_S1_073_ASC_centre.yaml`
   (first parametrisation, reasons in `sarvey.yaml`), with `num_cores: 15`. The `sarvey`
   section of `sarvey.yaml` takes every option of SARvey's `config.json`. The pipeline
@@ -165,8 +165,14 @@ Specific to this pipeline:
 - **Memory of SARvey.** Step 0 writes `ifg_stack.h5` with every interferogram of every AOI
   pixel and holds one patch of it in memory (`sarvey.general.num_patches`). For the Vienna
   centre and 2019-2026 (~380 dates, ~1100 interferograms with `num_ifgs: 3`) that is
-  ~7 GB, so 1 patch fits the 40 GiB. All of Vienna (~18 million pixels) would need ~165 GB
-  for `ifg_stack.h5`: at least 8 patches, and a larger volume. That has not been tried.
+  ~7 GB, so 1 patch fits the 40 GiB. Steps 3 and 4 are not split into patches: they hold
+  the interferogram phases of all second-order points at once (step 3 used ~2 GB for
+  84,000 points x 620 interferograms on the server test AOI). The number of points grows
+  with the AOI and with lower `coherence_p2` (test AOI: 14 % of the pixels at 0.8, 36 %
+  at 0.6). All of Vienna (~18 million pixels, ~1100 interferograms, roughly 2 million
+  points at 0.8) would need far more than 40 GiB in steps 3-4. SARvey is meant for areas
+  of a few km (the paper's largest S1 area is 6 x 4.5 km); for more of Vienna, run several
+  AOIs of about this size.
 - **Volume size.** Scaled from the full-Vienna ISCE2 stack (6.5 GB per date for 6 bursts,
   see the isce2-dolphin-mintpy README): for the centre's 2 bursts about 2.2 GB ISCE2 and
   0.3 GB bursts per date (8 GB for a date that falls back to the complete product), plus
