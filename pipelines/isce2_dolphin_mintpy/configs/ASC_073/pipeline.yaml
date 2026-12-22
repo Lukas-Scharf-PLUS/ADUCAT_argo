@@ -108,8 +108,9 @@ dolphin_run:
   # How the pipeline runs dolphin; none of these options changes dolphin's results.
   # Budget for the memory check before dolphin starts: it stops (and suggests a smaller
   # block_shape) if the estimate of phase linking is larger. null: 80 % of the pod's limit
-  # (56 Gi = 60.1 GB -> 48.1 GB). This does not limit dolphin while it runs.
-  memory_gb: 55
+  # (40 Gi = 42.9 GB -> 34.4 GB). 38 GB leaves ~5 GB of the 40 Gi limit to the rest of
+  # the pod. This does not limit dolphin while it runs.
+  memory_gb: 38
   # Start dolphin again (up to 3 times) if it is killed for lack of memory during
   # phase linking; it continues after the finished ministacks.
   max_restarts: 3
@@ -138,9 +139,9 @@ mintpy:
 
   ## computing resources
   mintpy.compute.cluster: local
-  # The CPUs of the mintpy pod (15). Not "all": that counts the cores of the whole node.
-  mintpy.compute.numWorker: 15
-  mintpy.compute.maxMemory: 40               # GB, for MintPy's block size; the mintpy pod has 56 GiB (room for MintPy going over it); server: 64
+  # The CPUs of the mintpy pod (14). Not "all": that counts the cores of the whole node.
+  mintpy.compute.numWorker: 14
+  mintpy.compute.maxMemory: 30               # GB, for MintPy's block size; the mintpy pod has 40 GiB (room for MintPy going over it); server: 64
   ## reference_point: Radetzkyplatz
   mintpy.reference.lalo: 48.2101, 16.3883
   ## correct_troposphere

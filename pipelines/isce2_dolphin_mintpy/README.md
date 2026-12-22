@@ -176,16 +176,25 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   MintPy option can be added there; see the isce2-dolphin-minpty README. An explicit
   `mintpy.reference.date` must be a date of the processed period. The isce step checks
   this before ISCE2 starts. Figures of every MintPy step are in `processed/mintpy/pic/`.
-- **Resources.** isce, dolphin and mintpy use 15 CPUs, the maximum of the cloud machine.
-  isce, dolphin and mintpy get 56 GiB. Every step requests the memory of its limit,
-  and the three big steps also their CPUs: Kubernetes reserves both, so a pod is not the
-  first to be evicted when the node runs short of memory (the limit stays the hard cap). The
-  config matches the 15 CPUs: `isce.num_proc × isce.omp_threads` = 5 × 3,
-  `dolphin.worker_settings.threads_per_worker` and
+- **Resources.** isce, dolphin and mintpy may use 15 CPUs (limit 15) and request 14; they
+  get 40 GiB (request = limit). The cloud machine has 16 CPUs and 64 GB, but the node's
+  system pods, Argo's `wait` sidecar and other pods on the node (such as the Jupyter
+  server) reserve part of it: requests of 15 CPUs / 56 GiB, then 14 CPUs / 52 GiB and
+  48 GiB left the isce pod Pending ("Insufficient cpu", "Insufficient memory").
+  `tools/memory_probe.yaml` found that 40 GiB fits and 42 GiB does not (2026-12-22); run
+  it again if the node or what runs on it changes. Every step requests the memory of its
+  limit: Kubernetes reserves it, so a pod is not the first to be evicted
+  when the node runs short of memory (the limit stays the hard cap). Above the CPU limit a
+  pod is only slowed down. The config matches the 15 CPUs: `isce.num_proc ×
+  isce.omp_threads` = 5 × 3, `dolphin.worker_settings.threads_per_worker` and
   `dolphin.unwrap_options.whirlwind_options.num_threads` = 15 (3 unwraps share them),
-  `mintpy.compute.numWorker` = 15. If a pod stays Pending with "Insufficient cpu" or
-  "Insufficient memory", the node has slightly less free: lower that step's request
-  (e.g. cpu 14).
+  `mintpy.compute.numWorker` = 14, and the memory: `dolphin_run.memory_gb` 38,
+  `mintpy.compute.maxMemory` 30. The mintpy step itself holds the whole time series in
+  memory twice (conversion of dolphin's time series, re-referencing): about 26 GiB for all
+  of Vienna and 2019-2026, which fits. If a pod still stays Pending, lower the request that the
+  message names, or check what else runs on the node (`kubectl describe node`, sections
+  "Allocatable" and "Allocated resources"). Only one big step fits on the node at a time,
+  so a second workflow waits Pending until the first one's big step has finished.
 - **dolphin options.** The `dolphin` section of `pipeline.yaml` uses dolphin's own config
   structure, and every dolphin option can be set there. The isce2-dolphin-minpty file
   `config/dolphin_options_reference.yaml` lists them all. Unwrapping uses whirlwind
@@ -210,7 +219,7 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   `pipeline.yaml`, default 3). Both only help while phase linking runs; see the
   isce2-dolphin-mintpy README, "3. dolphin", paragraph "Memory".
 - **Memory of dolphin.** Before dolphin starts, the pipeline estimates the memory peak of
-  phase linking and stops if it is above `dolphin_run.memory_gb` (55 GB in this config;
+  phase linking and stops if it is above `dolphin_run.memory_gb` (38 GB in this config;
   without it 80 % of the pod's limit), with a suggested `block_shape`. The budget does not
   limit dolphin while it runs. dolphin's memory use is logged every 60 s to
   `processed/logs/dolphin_memory.tsv` (uploaded with the logs). With this config

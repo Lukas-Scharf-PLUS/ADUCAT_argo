@@ -358,15 +358,22 @@ spec:
           - isce
           - crop
         resources:
-          # 15 CPUs = the maximum of the cloud machine; num_proc x omp_threads in the
-          # pipeline config = 5 x 3 = 15. Every step requests what its limit allows
-          # (CPU of the big steps and memory of all steps): Kubernetes reserves it, so the
-          # pod is not evicted first when the node runs short of memory. The limit stays
-          # the hard cap (OOMKilled above it). If a pod stays Pending with "Insufficient
-          # cpu" or "Insufficient memory", the node has slightly less free: lower that
-          # request (e.g. cpu "14").
-          requests: {cpu: "15", memory: 56Gi}
-          limits: {cpu: "15", memory: 56Gi}
+          # The cloud machine has 16 CPUs and 64 GB, but part of it is reserved: by the
+          # node's system pods, Argo's wait sidecar and other pods on the node (e.g. the
+          # Jupyter server). Pods requesting 15 CPUs / 56 Gi, then 14 CPUs / 52 Gi and
+          # 14 CPUs / 48 Gi stayed Pending ("Insufficient cpu", "Insufficient memory");
+          # tools/memory_probe.yaml found that 40 Gi fits and 42 Gi does not
+          # (2026-12-22, run it again if the node or what runs on it changes). Hence:
+          # - CPU: request 14, limit 15. The threads in the pipeline config (num_proc x
+          #   omp_threads = 5 x 3 = 15) may use all 15; above the limit a pod is only
+          #   slowed down, never killed.
+          # - Memory: request = limit = 40 Gi. Kubernetes reserves it, so the pod is not
+          #   evicted first when the node runs short of memory; above the limit it is
+          #   OOMKilled. dolphin_run.memory_gb in pipeline.yaml (38 GB) matches it.
+          # If a pod still stays Pending, lower the request that the message names
+          # (in all three big steps), or check what else runs on the node.
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
           - name: ephemeral-workdir
             mountPath: /work
@@ -451,11 +458,10 @@ spec:
           # Skipped (one log line) unless subpixel.enabled is true in pipeline.yaml.
           - subpixel
         resources:
-          # 15 CPUs = the maximum of the cloud machine; threads_per_worker and
-          # whirlwind_options.num_threads in the pipeline config = 15 (see the isce step
-          # if the pod stays Pending).
-          requests: {cpu: "15", memory: 56Gi}
-          limits: {cpu: "15", memory: 56Gi}
+          # threads_per_worker and whirlwind_options.num_threads in the pipeline config
+          # = 15 (why the request is 14 and the memory 40 Gi: see the isce step).
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
           - name: ephemeral-workdir
             mountPath: /work
@@ -541,10 +547,12 @@ spec:
             chmod 600 "$HOME/.cdsapirc"; fi;
             exec python -m isce_dolphin_mintpy run /work/input/config/pipeline.yaml --steps mintpy
         resources:
-          # 15 CPUs = the maximum of the cloud machine; mintpy.compute.numWorker in the
-          # pipeline config = 15 (see the isce step if the pod stays Pending).
-          requests: {cpu: "15", memory: 56Gi}
-          limits: {cpu: "15", memory: 56Gi}
+          # mintpy.compute.numWorker in the pipeline config = 14; maxMemory 30 GB fits
+          # in the 40 Gi. The pipeline itself holds the whole time series in memory twice
+          # (conversion of dolphin's time series, re-referencing): ~26 GiB for all of
+          # Vienna and 2019-2026 (378 dates x 2068 x 8821 pixels x 4 bytes) (why the request is 14 and the memory 40 Gi: see the isce step).
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
           - name: ephemeral-workdir
             mountPath: /work
