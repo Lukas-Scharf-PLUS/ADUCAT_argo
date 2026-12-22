@@ -1,0 +1,227 @@
+# Argo workflow: find the largest memory request that a big step can get on the
+# usera node right now.
+#
+# The big steps (isce, dolphin, mintpy, sarvey) stay Pending with "Insufficient
+# memory" when they request more than the node has free. The node reserves memory
+# for its own system pods, and pods that are still running (a Jupyter server, other
+# workflows) hold their requests, so the free amount is not visible from outside
+# without kubectl. This workflow finds it by trying:
+#
+#   node-info -> try 46Gi -> try 44Gi -> ... -> try 24Gi -> summary
+#
+# - node-info: a tiny pod that prints the node's name, CPUs and total memory.
+# - try-<size>: a pod with the resources of a big step (CPU request 14, limit 15,
+#   memory request = limit = <size>) that only prints a line. If it is not scheduled
+#   within 2 minutes (`timeout`, which counts the Pending time), it fails and the next,
+#   smaller size is tried. After the first size that starts, the rest are skipped.
+#   The workflow may end red because of the failed tries; the summary still runs.
+# - summary: prints every size with its result and the largest one that fit.
+# Each try has the same affinity, toleration and executor sidecar as the real steps,
+# so a size that fits here fits a big step too (as long as nothing else starts on
+# the node in between). Sizes are tried in steps of 2 GiB (4 GiB below 32).
+# Worst case (nothing fits): about 20 minutes. Nothing is written to the bucket.
+#
+# Before submitting: terminate the workflows whose pods are Pending. They reserve
+# nothing while Pending, but one could start when memory frees up and change the result.
+#
+# Submit with:  argo submit tools/memory_probe.yaml --watch
+# or paste this file in the Argo UI ("Submit new workflow"). The answer is in the log
+# of the `summary` step (and the first green try-<size> in the graph).
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: memory-probe-
+spec:
+  entrypoint: main
+  serviceAccountName: aducat
+  # Safety net: the whole probe never runs longer than an hour.
+  activeDeadlineSeconds: 3600
+  arguments:
+    parameters:
+      # Any image the cluster can pull that has bash; this one is cached on the node
+      # from the download steps.
+      - name: image
+        value: ghcr.io/lukas-scharf-plus/slc_downloader:latest
+      # CPU request of the big steps; the CPU limit is 15 as in the workflows.
+      - name: cpu_request
+        value: "14"
+
+  templates:
+    - name: main
+      steps:
+        - - name: node-info
+            template: node-info
+        # The first size is always tried; every next one only if the previous try failed
+        # (a skipped try means an earlier, larger size already fit).
+        - - name: try-46gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 46Gi}]}
+            continueOn: {failed: true, error: true}
+        - - name: try-44gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 44Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-46gi.status}} == Failed || {{steps.try-46gi.status}} == Error"
+        - - name: try-42gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 42Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-44gi.status}} == Failed || {{steps.try-44gi.status}} == Error"
+        - - name: try-40gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 40Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-42gi.status}} == Failed || {{steps.try-42gi.status}} == Error"
+        - - name: try-38gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 38Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-40gi.status}} == Failed || {{steps.try-40gi.status}} == Error"
+        - - name: try-36gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 36Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-38gi.status}} == Failed || {{steps.try-38gi.status}} == Error"
+        - - name: try-34gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 34Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-36gi.status}} == Failed || {{steps.try-36gi.status}} == Error"
+        - - name: try-32gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 32Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-34gi.status}} == Failed || {{steps.try-34gi.status}} == Error"
+        - - name: try-28gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 28Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-32gi.status}} == Failed || {{steps.try-32gi.status}} == Error"
+        - - name: try-24gi
+            template: try-with-timeout
+            arguments: {parameters: [{name: memory, value: 24Gi}]}
+            continueOn: {failed: true, error: true}
+            when: "{{steps.try-28gi.status}} == Failed || {{steps.try-28gi.status}} == Error"
+        - - name: summary
+            template: summary
+            arguments:
+              parameters:
+                # size:status pairs, largest first (status Succeeded, Failed or Skipped).
+                - name: results
+                  value: >-
+                    46Gi:{{steps.try-46gi.status}} 44Gi:{{steps.try-44gi.status}}
+                    42Gi:{{steps.try-42gi.status}} 40Gi:{{steps.try-40gi.status}}
+                    38Gi:{{steps.try-38gi.status}} 36Gi:{{steps.try-36gi.status}}
+                    34Gi:{{steps.try-34gi.status}} 32Gi:{{steps.try-32gi.status}}
+                    28Gi:{{steps.try-28gi.status}} 24Gi:{{steps.try-24gi.status}}
+
+    # Tiny pod: always fits. /proc/meminfo and nproc show the whole node, not the pod.
+    - name: node-info
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: IfNotPresent
+        command: [bash, -c]
+        args:
+          - |
+            echo "Node: $NODE_NAME"
+            echo "CPUs of the node: $(nproc)"
+            grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+            echo "(MemTotal is the RAM of the machine; Kubernetes keeps part of it for the"
+            echo " system, and running pods hold their requests even when they use less.)"
+        env:
+          - name: NODE_NAME
+            valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: 500m, memory: 256Mi}
+
+    # Wrapper around one try. When a template hits its `timeout`, Argo fails the whole
+    # step group it is in, whatever continueOn says (seen on this cluster: the first
+    # timeout ended the probe). Inside this wrapper that only fails the wrapper, and
+    # the wrapper is an ordinary failed step, so continueOn in `main` lets the next,
+    # smaller size run.
+    - name: try-with-timeout
+      inputs:
+        parameters:
+          - name: memory
+      steps:
+        - - name: try
+            template: try
+            arguments: {parameters: [{name: memory, value: "{{inputs.parameters.memory}}"}]}
+
+    # One try: the resources of a big step with the memory of the input parameter.
+    # Kubernetes resources cannot hold a parameter directly, so they are set with
+    # podSpecPatch (Argo's way to template them).
+    - name: try
+      inputs:
+        parameters:
+          - name: memory
+      # Counts from the creation of the pod, including the time it waits Pending.
+      timeout: 120s
+      podSpecPatch: '{"containers": [{"name": "main", "resources": {"requests": {"cpu": "{{workflow.parameters.cpu_request}}", "memory": "{{inputs.parameters.memory}}"}, "limits": {"cpu": "15", "memory": "{{inputs.parameters.memory}}"}}}]}'
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: IfNotPresent
+        command: [bash, -c]
+        args:
+          - |
+            echo "A pod with {{inputs.parameters.memory}} and {{workflow.parameters.cpu_request}} CPUs started on node $NODE_NAME."
+            limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes)
+            echo "Memory limit of this container: $limit bytes"
+        env:
+          - name: NODE_NAME
+            valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+
+    - name: summary
+      inputs:
+        parameters:
+          - name: results
+      container:
+        image: "{{workflow.parameters.image}}"
+        imagePullPolicy: IfNotPresent
+        command: [bash, -c]
+        args:
+          - |
+            echo "Memory request (with {{workflow.parameters.cpu_request}} CPUs) -> result:"
+            largest=""
+            for result in {{inputs.parameters.results}}; do
+              size=${result%%:*}
+              status=${result#*:}
+              printf '  %-6s %s\n' "$size" "$status"
+              if [ -z "$largest" ] && [ "$status" = Succeeded ]; then largest=$size; fi
+            done
+            echo
+            if [ -n "$largest" ]; then
+              echo "Largest memory request that fits right now: $largest"
+              echo "Set the big steps to at most this (a little less leaves room if more starts on the node)."
+            else
+              echo "None of the sizes fits: check what else runs on the node (Jupyter server, other workflows)."
+            fi
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: 500m, memory: 256Mi}
+
+  # Same user as the pipeline images (UID/GID 57439, non-root).
+  securityContext:
+    runAsUser: 57439
+    runAsGroup: 57439
+    runAsNonRoot: true
+
+  # The same node as the pipelines.
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: node_group
+                operator: In
+                values: [usera]
+  tolerations:
+    - key: hub.jupyter.org_dedicated
+      operator: Equal
+      value: usera
+      effect: NoSchedule
+
+  # Keep the finished probe (and its logs) for a day.
+  ttlStrategy:
+    secondsAfterCompletion: 86400

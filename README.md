@@ -32,6 +32,8 @@ aducat_argo/
 │       ├── workflow.yaml          the Argo workflow
 │       ├── configs/ASC_073/       isce.yaml, sarvey.yaml
 │       └── README.md
+├── tools/
+│   └── memory_probe.yaml          finds the largest memory request that fits on the node
 └── README.md
 ```
 
@@ -49,6 +51,14 @@ WP5_Infrastructure_and_Underground_Safety/argo_configs/<pipeline>/<track>/<file>
 
 For example `argo_configs/isce2_dolphin_mintpy/ASC_073/pipeline.yaml`. Upload a
 config again after every change, as described in each pipeline's README.
+
+## Tools
+
+`tools/memory_probe.yaml` is a small workflow for when a big step stays Pending with
+"Insufficient memory". It tries pods with the CPU of a big step and 46, 44, ... 24 GiB
+of memory, one after another, and its `summary` step prints the largest size that
+starts on the node. Nothing is written to the bucket. Terminate Pending workflows
+before running it.
 
 ## Common setup
 
