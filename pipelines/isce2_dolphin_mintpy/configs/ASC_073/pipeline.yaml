@@ -74,12 +74,12 @@ dolphin:
   ps_options:
     amp_dispersion_threshold: 0.25
   phase_linking:
-    ministack_size: 20
+    ministack_size: 15
     half_window: {x: 7, y: 3}
     shp_method: glrt
     mask_input_ps: true
   interferogram_network:
-    max_bandwidth: 6             # each date with its 6 nearest neighbours
+    max_bandwidth: 4             # each date with its 4 nearest neighbours
   unwrap_options:
     # Same unwrapper as the compass-dolphin pipeline (whirlwind-insar 0.10.0).
     unwrap_method: whirlwind
@@ -98,8 +98,8 @@ dolphin:
     gpu_enabled: false
     n_parallel_bursts: 1
     # Results do not depend on the block size (bit-identical in the memory test).
-    # Memory estimate for 5 years (up to 29 SLCs per ministack): about 23 GB with 512 x 512,
-    # about 9 GB with 256 x 256.
+    # Memory estimate (ministack_size 15: up to 15 + 10 compressed = 25 SLCs per ministack,
+    # for 5 years as for 2019-2026): about 20 GB with 512 x 512, about 8 GB with 256 x 256.
     block_shape:
       - 512
       - 512

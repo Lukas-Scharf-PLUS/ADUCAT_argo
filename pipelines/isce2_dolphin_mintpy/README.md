@@ -130,8 +130,8 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
 
 - `platforms`: satellites to download, `all` (default) or e.g. `S1A`, `"S1C S1D"`.
 - `slc_mode`: `bursts` (default) downloads only the bursts covering `slc_bbox`, about
-  0.7 GB instead of 8 GB per date, and a complete product for a date whose bursts are
-  missing from the catalogue or fail. `full` downloads complete products only and needs
+  1.2 GB per date on disk (0.7 GB download) instead of 8 GB, and a complete product for
+  a date whose bursts are missing from the catalogue or fail. `full` downloads complete products only and needs
   only the S3 keys. ISCE2 gives the same stack from both. That was tested with bursts
   cut from complete products; check the first run with real CDSE bursts (SLC_downloader
   `tools/compare_with_isce2.py`).
@@ -165,11 +165,14 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   pipeline. ISCE2 processes every burst overlapping it, in the swaths whose real
   footprints cover it. dolphin and MintPy only process the AOI itself.
 - **Volume size.** Measured in the 5-year server run of greater Vienna (209 dates, the
-  settings of `configs/ASC_073/pipeline.yaml`): per date about 6.5 GB ISCE2 and 1.9 GB
-  dolphin, plus about 0.75 GB bursts (8 GB for a date that falls back to the complete
-  product) and about 1.5 GB MintPy (calculated), plus about 10 GB fixed geometry.
-  Nothing is deleted during the run, so the peak is the sum: about 4.1 TB for
-  2019-01 ... 2026-11 (378 dates) with bursts only. Set `storage` under
+  settings of `configs/ASC_073/pipeline.yaml` then, with `max_bandwidth: 6`): per date
+  about 6.5 GB ISCE2 and 1.9 GB dolphin (less with the current `max_bandwidth: 4`, which
+  makes 4 instead of 6 interferograms per date, so the estimate is on the safe side),
+  plus about 1.2 GB bursts (measured on disk for track 73, 2019-2026; 8 GB for a date
+  that falls back to the complete product) and about 1.5 GB MintPy (calculated), plus
+  about 10 GB fixed geometry. Nothing is deleted during the run, so the peak is the sum:
+  about 4.3 TB for 2019-01 ... 2026-11 (378 dates) with bursts only. Every date that
+  stays a complete product adds about 6.6 GB. Set `storage` under
   `volumeClaimTemplates` accordingly and check the storage report of the run.
 - **MintPy options.** In the `mintpy` section of `pipeline.yaml`, every key that starts with
   `mintpy.` is an original `smallbaselineApp.cfg` option, passed to MintPy unchanged. Any
@@ -223,6 +226,7 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   without it 80 % of the pod's limit), with a suggested `block_shape`. The budget does not
   limit dolphin while it runs. dolphin's memory use is logged every 60 s to
   `processed/logs/dolphin_memory.tsv` (uploaded with the logs). With this config
-  (strides 1 x 1, half window 7 x 3, 512 x 512 blocks, ministacks of 20) the estimate is
-  about 24 GB, for 5 years as for 2019-2026, because a ministack never holds more than
-  20 new plus 10 compressed SLCs; 256 x 256 blocks would need about 9 GB.
+  (strides 1 x 1, half window 7 x 3, 512 x 512 blocks, ministacks of 15) the estimate is
+  about 20 GB, for 5 years as for 2019-2026, because a ministack never holds more than
+  15 new plus 10 compressed SLCs; 256 x 256 blocks would need about 8 GB. (With
+  ministacks of 20 it was about 23 GB.)

@@ -64,9 +64,10 @@ spec:
         value: "2026-11-01"          
       - name: slc_bbox
         value: 16.18 48.11 16.59 48.33 # WEST SOUTH EAST NORTH, covers the AOI in the config
-      # "bursts": only the bursts covering slc_bbox (~0.7 GB per date for Vienna
-      # IW1+IW2 instead of ~8 GB), complete products for dates without them. Needs
-      # the CDSE account (keys USERNAME and PASSWORD in the secret "cdse").
+      # "bursts": only the bursts covering slc_bbox (Vienna IW1+IW2: ~1.2 GB per date
+      # on disk, ~0.7 GB download, instead of ~8 GB), complete products for dates
+      # without them. Needs the CDSE account (keys USERNAME and PASSWORD in the
+      # secret "cdse").
       # "full": complete products only, with the S3 keys alone.
       - name: slc_mode
         value: bursts
