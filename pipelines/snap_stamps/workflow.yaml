@@ -1,0 +1,1005 @@
+# Argo workflow: the SNAP -> StaMPS persistent scatterer (PS) chain from the Sentinel-1
+# download to the PS point file.
+#
+#   check-inputs -> download-slc -> download-orbits -> snap -> prep -> stamps -> export [-> compare]
+#
+# - check-inputs: loads psi.yaml and the DEM from the bucket and checks them (config valid,
+#                 paths as this workflow expects, DEM and slc_bbox cover the AOI) before
+#                 hours of downloading start.
+# - download-slc: SLC_downloader in burst mode. It keeps the CDSE burst zips
+#                 (--keep_burst_zips), the input the PSI pipeline reads; the SAFE folders
+#                 it also builds are only used by the orbit download.
+# - snap:         per date (3 at a time): bursts -> SAFE (phidown), split + orbits,
+#                 coregistration with ESD, interferogram, swath merge, subset, StaMPS
+#                 export (SNAP via sarpyx). Restartable: finished dates are skipped.
+# - prep:         StaMPS mt_prep_snap: PS candidates per patch (amplitude dispersion).
+# - stamps:       pystamps, StaMPS steps 1-8 (patches; steps 5-8 in parts along range).
+# - export:       PS points with velocity and time series (results/ps_points.parquet).
+# - compare:      velocity comparison with EGMS; only if the parameter egms_key is set.
+# Every PSI step is a step of the psi_pipeline image (`python -m snap_stamps run psi.yaml
+# --steps <step>`), so each has its own log, resources and uploaded output.
+#
+# Restarts: a failed workflow and its volume are kept for 3 days (ttlStrategy,
+# volumeClaimGC). RETRY in the Argo UI (or `argo retry <name>`) runs the failed step and
+# the ones after it again on the same volume: the snap step skips finished dates, the
+# stamps step runs with --resume (parameter stamps_resume) and keeps finished steps and
+# patches. Every step loads psi.yaml from the bucket again: after a config error, upload
+# the corrected file and RETRY. The download steps and the snap step retry once by
+# themselves (retryStrategy), e.g. after a CDSE outage or a single failed date.
+#
+# All steps share one volume (ephemeral-workdir, mounted at /work):
+#
+#   /work/input/      slc/S1_<orbit>_<ASC|DES>/burst_zips/, SAFE folders, inventory/
+#                     orbits/                downloaded by the download steps
+#                     dem/dem.tif, config/psi.yaml, egms/egms.parquet   from the bucket
+#   /work/processed/psi/   paths.work_dir of psi.yaml: stack.csv, logs/, snap/, stamps/,
+#                          pystamps_home/, results/
+#   /work/logs/       console log of every step (argo_<step>.log), peak volume use,
+#                     logs of SNAP dates that failed, storage_report.txt/.json
+#   /work/tmp/        TMPDIR of the PSI steps (not the container's small disk)
+#
+# Uploaded to <s3_output_prefix>/<workflow name>/: processed/psi/results (ps_points.parquet,
+# EGMS comparison), processed/psi/logs (pipeline.log, storage.csv, versions.json, pystamps
+# and mt_prep_snap logs), processed/psi/stack.csv, processed/psi/pipeline_config.yaml,
+# processed/psi/stamps/parms.mat and parts/parts.json, logs/. The SLCs, orbits, SNAP
+# products and the StaMPS folder are not uploaded.
+#
+# Submit with:  argo submit pipelines/snap_stamps/workflow.yaml
+# Other dates:  argo submit pipelines/snap_stamps/workflow.yaml -p start_date=... -p end_date=...
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: snap-stamps-
+spec:
+  entrypoint: main
+  # Storage report after every run, also after a failure (see storage-report).
+  onExit: storage-report
+  serviceAccountName: aducat
+  arguments:
+    parameters:
+      # --- SLC search (slc-downloader) ---
+      - name: orbit_state
+        value: ascending
+      - name: relative_orbit
+        value: "73"                    # must match paths.burst_dir in psi.yaml (checked)
+      - name: instrument_mode
+        value: IW
+      # Satellites to download: "all" or a subset such as "S1A" or "S1C S1D".
+      - name: platforms
+        value: all
+      # Default: 2020-2024, the period of the whole-Vienna run of the PSI_pipeline
+      # repository (and of EGMS L2A 2020-2024), so the first cloud run can be compared
+      # with it. The stack uses every downloaded date (psi.yaml does not limit them).
+      - name: start_date
+        value: "2020-01-01"
+      - name: end_date
+        value: "2024-12-31"
+      # WEST SOUTH EAST NORTH: must cover the AOI of psi.yaml plus its buffer (checked by
+      # check-inputs): Vienna plus 200 m is 16.177-16.592 E, 48.114-48.327 N, a little
+      # more than the 16.18 48.11 16.59 48.33 of the ISCE2 workflows.
+      - name: slc_bbox
+        value: 16.17 48.11 16.60 48.33
+      # Swaths of the burst download: those of stack.swaths in psi.yaml (checked).
+      # Vienna lies in IW1 and IW2 of track 73: 3 bursts per swath cover slc_bbox, the
+      # pipeline uses 2 of them (stack.burst_ids).
+      - name: slc_swaths
+        value: IW1 IW2
+      - name: slc_max_threads
+        value: "4"                     # CDSE allows 4 connections per user
+      # Attempts per burst (and per file of a complete product). On 2026-12-21/22
+      # the burst service failed about half of all requests with HTTP 500 for many
+      # hours; 8 attempts wait up to ~10 min per burst (5 s doubling to 300 s).
+      - name: slc_max_retries
+        value: "8"
+      # "true": if a date fell back to a complete product or failed, the download step
+      # runs the downloader a second time with --replace_full_with_bursts. The PSI
+      # pipeline reads only burst zips, so a date that stays a complete product is
+      # skipped; hence "true" here (the ISCE2 pipelines use complete products as well).
+      - name: slc_second_pass
+        value: "true"
+
+      # --- inputs from the bucket (keys in the artifact repository bucket) ---
+      # The DEM is loaded as /work/input/dem/dem.tif whatever its key. Its height datum must
+      # match paths.dem_vertical_datum in psi.yaml. Default: the 10 m DEM of the ISCE2
+      # pipelines. The whole-Vienna run of PSI_pipeline used the 5 m version
+      # (vienna_bevdsm_cop30_ellipsoid_5m.tif): upload it and set this key to compare
+      # with that run exactly.
+      - name: dem_key
+        value: WP5_Infrastructure_and_Underground_Safety/DEM/vienna_bevdsm_cop30_ellipsoid_10m.tif
+      - name: psi_config_key
+        value: WP5_Infrastructure_and_Underground_Safety/argo_configs/snap_stamps/ASC_073/psi.yaml
+      # EGMS points (Parquet) for the compare step, e.g. EGMS L2A 073 2020-2024. Empty: no
+      # comparison. Loaded to /work/input/egms/egms.parquet (comparison.egms_file in psi.yaml).
+      - name: egms_key
+        value: ""
+
+      # --- stamps step ---
+      # "true": run the stamps step with --resume, so a RETRY keeps the finished pystamps
+      # steps and patches (e.g. after a step stopped at its memory limit). Set "false" to
+      # recompute from pystamps.start_step, e.g. after changing StaMPS parameters of a
+      # step that already ran.
+      - name: stamps_resume
+        value: "true"
+
+      # --- outputs ---
+      - name: s3_output_prefix
+        value: WP5_Infrastructure_and_Underground_Safety/SNAP-STAMPS
+
+      # --- images ---
+      # `latest` follows every push to main (imagePullPolicy: Always). Pin
+      # sha-<commit> or version tags for reproducible runs.
+      - name: downloader_image
+        value: ghcr.io/lukas-scharf-plus/slc_downloader:latest
+      - name: psi_image
+        value: ghcr.io/lukas-scharf-plus/psi_pipeline:latest
+
+  templates:
+    - name: main
+      dag:
+        tasks:
+          - name: check-inputs
+            template: check-inputs
+          - name: download-slc
+            template: download-slc
+            dependencies: [check-inputs]
+          - name: download-orbits
+            template: download-orbits
+            dependencies: [download-slc]
+          - name: snap
+            template: snap
+            dependencies: [download-orbits]
+          - name: prep
+            template: prep
+            dependencies: [snap]
+          - name: stamps
+            template: stamps
+            dependencies: [prep]
+          - name: export
+            template: export
+            dependencies: [stamps]
+          - name: compare
+            template: compare
+            dependencies: [export]
+            when: "'{{workflow.parameters.egms_key}}' != ''"
+
+    # Loads psi.yaml and the DEM into the volume and checks them in a minute, so a wrong
+    # config or DEM does not fail the snap step after hours of downloading:
+    # - the pipeline's own config check (unknown options, values, dates, ...)
+    # - the paths are the folders this workflow uses (burst zips of the downloader for
+    #   this track, orbits, DEM, work_dir /work/processed/psi)
+    # - stack.relative_orbit and stack.swaths fit the download parameters
+    # - SNAP's gpt and the StaMPS tools exist in the image
+    # - the DEM and slc_bbox cover the buffered AOI
+    # - with egms_key, comparison.egms_file is the path the EGMS file is loaded to
+    # Exit 2 with a list of the problems.
+    - name: check-inputs
+      inputs:
+        artifacts:
+          - name: dem
+            path: /work/input/dem/dem.tif
+            s3: {key: "{{workflow.parameters.dem_key}}"}
+          - name: psi-config
+            path: /work/input/config/psi.yaml
+            s3: {key: "{{workflow.parameters.psi_config_key}}"}
+      container:
+        image: "{{workflow.parameters.psi_image}}"
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p /work/logs
+            python - <<'EOF' 2>&1 | tee /work/logs/argo_check-inputs.log
+            """Check psi.yaml, the DEM and the download parameters before the download."""
+            import os
+            import sys
+            from pathlib import Path
+
+            import yaml
+
+            CONFIG_FILE = Path("/work/input/config/psi.yaml")
+            ORBIT_DIR = "/work/input/orbits"
+            DEM_FILE = "/work/input/dem/dem.tif"
+            WORK_DIR = "/work/processed/psi"
+            EGMS_FILE = "/work/input/egms/egms.parquet"
+
+            orbit = int(os.environ["RELATIVE_ORBIT"])
+            direction = os.environ["ORBIT_STATE"][:3].upper()
+            burst_dir = f"/work/input/slc/S1_{orbit:03d}_{direction}/burst_zips"
+            problems = []
+
+            raw_paths = (yaml.safe_load(CONFIG_FILE.read_text()) or {}).get("paths") or {}
+            for option, expected in (("burst_dir", burst_dir), ("orbit_dir", ORBIT_DIR),
+                                     ("dem_file", DEM_FILE), ("work_dir", WORK_DIR)):
+                if raw_paths.get(option) != expected:
+                    problems.append(f"paths.{option} is {raw_paths.get(option)!r}, this workflow needs {expected!r}")
+            if problems:
+                print("psi.yaml does not fit this workflow:\n  " + "\n  ".join(problems))
+                sys.exit(2)
+
+            # The config check needs the input folders, which the download fills later.
+            Path(burst_dir).mkdir(parents=True, exist_ok=True)
+            Path(ORBIT_DIR).mkdir(parents=True, exist_ok=True)
+            from snap_stamps.aoi import buffered_bbox
+            from snap_stamps.config import ConfigError, load_config
+            from snap_stamps.stamps_prep import PREP_COMMAND
+            try:
+                config = load_config(CONFIG_FILE)
+            except ConfigError as error:
+                print(f"Configuration error in psi.yaml: {error}")
+                sys.exit(2)
+
+            if config.stack.relative_orbit not in (None, orbit):
+                problems.append(f"stack.relative_orbit is {config.stack.relative_orbit}, the download is track {orbit}")
+            download_swaths = os.environ["SLC_SWATHS"].split()
+            missing = [swath for swath in config.stack.swaths if swath not in download_swaths]
+            if missing:
+                problems.append(f"stack.swaths {config.stack.swaths}: {missing} not in slc_swaths {download_swaths}")
+            if not Path(config.snap.gpt).is_file():
+                problems.append(f"snap.gpt {config.snap.gpt} does not exist in the image")
+            if not PREP_COMMAND.is_file():
+                problems.append(f"StaMPS tools missing in the image ({PREP_COMMAND})")
+
+            south, north, west, east = buffered_bbox(config.aoi)
+            from osgeo import gdal
+            gdal.UseExceptions()
+            dem = gdal.Open(DEM_FILE)
+            x0, dx, _, y0, _, dy = dem.GetGeoTransform()
+            dem_west, dem_east = sorted((x0, x0 + dx * dem.RasterXSize))
+            dem_south, dem_north = sorted((y0, y0 + dy * dem.RasterYSize))
+            print(f"DEM: {dem.RasterXSize} x {dem.RasterYSize} pixels, "
+                  f"{dem_west:.3f}-{dem_east:.3f} E, {dem_south:.3f}-{dem_north:.3f} N")
+            if not (dem_west <= west and dem_east >= east and dem_south <= south and dem_north >= north):
+                problems.append("the DEM does not cover the buffered AOI "
+                                f"({west:.3f}-{east:.3f} E, {south:.3f}-{north:.3f} N)")
+            box_west, box_south, box_east, box_north = (float(value) for value in os.environ["SLC_BBOX"].split())
+            if not (box_west <= west and box_east >= east and box_south <= south and box_north >= north):
+                problems.append(f"slc_bbox {os.environ['SLC_BBOX']} does not cover the buffered AOI "
+                                f"({west:.3f} {south:.3f} {east:.3f} {north:.3f})")
+            if os.environ.get("EGMS_KEY") and str(config.comparison.egms_file) != EGMS_FILE:
+                problems.append(f"egms_key is set, so comparison.egms_file must be {EGMS_FILE}")
+
+            if problems:
+                print("Problems:\n  " + "\n  ".join(problems))
+                sys.exit(2)
+            print(f"psi.yaml OK: swaths {'+'.join(config.stack.swaths)}, bursts {config.stack.burst_ids}, "
+                  f"{config.stamps.range_patches} x {config.stamps.azimuth_patches} patches, "
+                  f"pystamps memory limit {config.pystamps.memory_limit_gb} GiB")
+            EOF
+        env:
+          - name: RELATIVE_ORBIT
+            value: "{{workflow.parameters.relative_orbit}}"
+          - name: ORBIT_STATE
+            value: "{{workflow.parameters.orbit_state}}"
+          - name: SLC_SWATHS
+            value: "{{workflow.parameters.slc_swaths}}"
+          - name: SLC_BBOX
+            value: "{{workflow.parameters.slc_bbox}}"
+          - name: EGMS_KEY
+            value: "{{workflow.parameters.egms_key}}"
+        resources:
+          requests: {cpu: "1", memory: 4Gi}
+          limits: {cpu: "2", memory: 4Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # Same download step as in the ISCE2 workflows, in burst mode with the burst zips kept.
+    - name: download-slc
+      retryStrategy:
+        limit: "1"
+        retryPolicy: OnFailure
+      outputs:
+        artifacts:
+          - name: download-slc-log
+            path: /work/logs/download-slc.log
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/logs/download-slc.log"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.downloader_image}}"
+        # `command` replaces the image ENTRYPOINT; _entrypoint.sh activates the
+        # micromamba environment, so it has to stay in front of bash/python.
+        # bash gets the log file as $0 and the downloader command as "$@".
+        # The second pass (slc_second_pass) runs the same command with
+        # --replace_full_with_bursts; both passes (and a retry) go into the same log,
+        # and the step's exit code is that of the last pass that ran.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")"
+            {
+              "$@"; status=$?
+              if [ "$status" -ne 2 ] && [ "$SLC_SECOND_PASS" = true ] &&
+                 grep -qsE ',full \(fallback\),|,failed,' /work/input/slc/*/inventory/acquisitions.csv; then
+                echo "=== Second pass: bursts for the dates that fell back to complete products or failed ==="
+                "$@" --replace_full_with_bursts; second=$?
+                # The first pass ran with the same parameters and credentials, so exit 2
+                # here means an image without --replace_full_with_bursts: keep pass 1.
+                if [ "$second" -eq 2 ]; then
+                  echo "WARNING: the second pass did not start (exit 2); keeping the result of the first pass"
+                else
+                  status=$second
+                fi
+              fi
+              exit "$status"
+            } 2>&1 | tee -a "$0"
+        args:
+          - /work/logs/download-slc.log
+          - python
+          - src/download_slc.py
+          - --orbit_state
+          - "{{workflow.parameters.orbit_state}}"
+          - --relative_orbit
+          - "{{workflow.parameters.relative_orbit}}"
+          - --instrument_mode
+          - "{{workflow.parameters.instrument_mode}}"
+          - --platforms
+          - "{{workflow.parameters.platforms}}"
+          - --swaths
+          - "{{workflow.parameters.slc_swaths}}"
+          - --start_date
+          - "{{workflow.parameters.start_date}}"
+          - --end_date
+          - "{{workflow.parameters.end_date}}"
+          - --bbox
+          - "{{workflow.parameters.slc_bbox}}"
+          - --max_threads
+          - "{{workflow.parameters.slc_max_threads}}"
+          - --threads_per_file
+          - "1"
+          - --max_retries
+          - "{{workflow.parameters.slc_max_retries}}"
+          # Always bursts: the PSI pipeline reads the burst zips (complete products only
+          # come in as fallback and are skipped by it).
+          - --mode
+          - bursts
+          - --keep_burst_zips
+          - --base_path
+          - /work/input/slc
+        env:
+          - name: SLC_SECOND_PASS
+            value: "{{workflow.parameters.slc_second_pass}}"
+          - name: cdse_S3_KEY
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_KEY}
+          - name: cdse_S3_SECRET
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_SECRET}
+          # CDSE login (email and password) for the burst download. optional: without
+          # these keys in the secret the downloader stops at once with "Missing CDSE
+          # account" (a missing required key would keep the pod from starting at all).
+          - name: CDSE_USERNAME
+            valueFrom:
+              secretKeyRef: {name: cdse, key: USERNAME, optional: true}
+          - name: CDSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: cdse, key: PASSWORD, optional: true}
+        resources:
+          requests: {cpu: "2", memory: 8Gi}
+          limits: {cpu: "4", memory: 8Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # Orbit files for every downloaded SAFE folder (the burst SAFEs name the dates).
+    - name: download-orbits
+      retryStrategy:
+        limit: "1"
+        retryPolicy: OnFailure
+      outputs:
+        artifacts:
+          - name: download-orbits-log
+            path: /work/logs/download-orbits.log
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/logs/download-orbits.log"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.downloader_image}}"
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - 'set -o pipefail; mkdir -p "$(dirname "$0")"; "$@" 2>&1 | tee -a "$0"'
+        args:
+          - /work/logs/download-orbits.log
+          - python
+          - src/download_orbits.py
+          - --safe_dir
+          - /work/input/slc
+          - --orbit_dir
+          - /work/input/orbits
+        env:
+          - name: cdse_S3_KEY
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_KEY}
+          - name: cdse_S3_SECRET
+            valueFrom:
+              secretKeyRef: {name: cdse, key: S3_SECRET}
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {cpu: "2", memory: 2Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # SNAP for every date of the stack (the longest step: ~3 min per date with 3 dates
+    # at a time, estimated from the whole-Vienna run). A date that fails does not stop
+    # the others; the step then fails after all dates and its retry (or a RETRY) only
+    # processes the dates without a "done" marker. The logs of those dates are copied
+    # to /work/logs/snap_failed_dates/ (uploaded by storage-report).
+    - name: snap
+      retryStrategy:
+        limit: "1"
+        retryPolicy: OnFailure
+      inputs:
+        artifacts:
+          - name: psi-config
+            path: /work/input/config/psi.yaml
+            s3: {key: "{{workflow.parameters.psi_config_key}}"}
+      outputs:
+        artifacts:
+          # pipeline.log, storage.csv, versions.json and the logs of mt_prep_snap/pystamps.
+          - name: psi-logs
+            path: /work/processed/psi/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/logs"
+            archive:
+              none: {}
+          - name: stack-table
+            path: /work/processed/psi/stack.csv
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/stack.csv"
+            archive:
+              none: {}
+          - name: psi-config-used
+            path: /work/processed/psi/pipeline_config.yaml
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/pipeline_config.yaml"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.psi_image}}"
+        # Log wrapper plus peak tracking (as in the other workflows): samples the volume
+        # usage every 60 s and keeps the maximum in $PEAK_FILE for the storage report.
+        # The log is appended to, so the step's retry and a RETRY keep the earlier output.
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            ( max=0
+              # On kill, also stop the running sleep instead of leaving it behind.
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
+            "$@" 2>&1 | tee -a "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            # Keep the SNAP log of every date that did not finish (no "done" marker).
+            for log in /work/processed/psi/snap/dates/*/snap.log; do
+              [ -f "$log" ] || continue
+              date_dir=$(dirname "$log")
+              if [ ! -e "$date_dir/done" ]; then
+                mkdir -p /work/logs/snap_failed_dates
+                cp "$log" "/work/logs/snap_failed_dates/$(basename "$date_dir").log"
+              fi
+            done
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_snap.bytes
+          - name: TMPDIR
+            value: /work/tmp
+        args:
+          - /work/logs/argo_snap.log
+          - python
+          - -m
+          - snap_stamps
+          - run
+          - /work/input/config/psi.yaml
+          - --steps
+          - snap
+        resources:
+          # Same as the big steps of the other workflows. The cloud machine has 16 CPUs
+          # and 64 GB, but only 14 CPUs / 40 Gi can be requested
+          # (tools/memory_probe.yaml, 2026-12-22): CPU request 14, limit 15 (the 3 x 5
+          # SNAP threads of psi.yaml may use all 15), memory request = limit = 40 Gi.
+          # SNAP needs ~27 GB for 3 dates at a time (psi.yaml, snap section).
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # StaMPS mt_prep_snap: PS candidates per patch (13 min for the 207 dates of the
+    # whole-Vienna run; single-threaded C++ and csh, little memory).
+    - name: prep
+      inputs:
+        artifacts:
+          - name: psi-config
+            path: /work/input/config/psi.yaml
+            s3: {key: "{{workflow.parameters.psi_config_key}}"}
+      outputs:
+        artifacts:
+          - name: psi-logs
+            path: /work/processed/psi/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/logs"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.psi_image}}"
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            # The log wrapper of the snap step, without its SNAP part.
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            ( max=0
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
+            "$@" 2>&1 | tee -a "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_prep.bytes
+          - name: TMPDIR
+            value: /work/tmp
+        args:
+          - /work/logs/argo_prep.log
+          - python
+          - -m
+          - snap_stamps
+          - run
+          - /work/input/config/psi.yaml
+          - --steps
+          - prep
+        resources:
+          requests: {cpu: "4", memory: 16Gi}
+          limits: {cpu: "4", memory: 16Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # pystamps, StaMPS steps 1-8 (~3 h for steps 1-4 and minutes for steps 5-8 in parts
+    # in the whole-Vienna run). A step that needs more than pystamps.memory_limit_gb
+    # stops with an error that names the settings to change; RETRY then continues with
+    # the missing patches (stamps_resume).
+    - name: stamps
+      inputs:
+        artifacts:
+          - name: psi-config
+            path: /work/input/config/psi.yaml
+            s3: {key: "{{workflow.parameters.psi_config_key}}"}
+      outputs:
+        artifacts:
+          - name: psi-logs
+            path: /work/processed/psi/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/logs"
+            archive:
+              none: {}
+          # The StaMPS parameters used (written from psi.yaml) and the plan of the parts.
+          - name: parms-mat
+            path: /work/processed/psi/stamps/parms.mat
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/stamps/parms.mat"
+            archive:
+              none: {}
+          - name: parts-plan
+            path: /work/processed/psi/stamps/parts/parts.json
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/stamps/parts/parts.json"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.psi_image}}"
+        # The wrapper of the other PSI steps, plus --resume if stamps_resume is "true".
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            if [ "$STAMPS_RESUME" = true ]; then set -- "$@" --resume; fi
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            ( max=0
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
+            "$@" 2>&1 | tee -a "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_stamps.bytes
+          - name: TMPDIR
+            value: /work/tmp
+          - name: STAMPS_RESUME
+            value: "{{workflow.parameters.stamps_resume}}"
+        args:
+          - /work/logs/argo_stamps.log
+          - python
+          - -m
+          - snap_stamps
+          - run
+          - /work/input/config/psi.yaml
+          - --steps
+          - stamps
+        resources:
+          # Like the snap step. pystamps.memory_limit_gb (34 GiB in psi.yaml) stays below
+          # the 40 Gi, so a step that needs too much stops with pystamps' error message
+          # instead of being OOMKilled.
+          requests: {cpu: "14", memory: 40Gi}
+          limits: {cpu: "15", memory: 40Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # PS points with velocity and time series: results/ps_points.parquet (2 min, peak
+    # ~10 GB for the 207 dates of the whole-Vienna run; memory grows with the dates).
+    - name: export
+      inputs:
+        artifacts:
+          - name: psi-config
+            path: /work/input/config/psi.yaml
+            s3: {key: "{{workflow.parameters.psi_config_key}}"}
+      outputs:
+        artifacts:
+          - name: psi-results
+            path: /work/processed/psi/results
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/results"
+            archive:
+              none: {}
+          - name: psi-logs
+            path: /work/processed/psi/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/logs"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.psi_image}}"
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            # The log wrapper of the snap step, without its SNAP part.
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            ( max=0
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
+            "$@" 2>&1 | tee -a "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_export.bytes
+          - name: TMPDIR
+            value: /work/tmp
+        args:
+          - /work/logs/argo_export.log
+          - python
+          - -m
+          - snap_stamps
+          - run
+          - /work/input/config/psi.yaml
+          - --steps
+          - export
+        resources:
+          requests: {cpu: "4", memory: 32Gi}
+          limits: {cpu: "4", memory: 32Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # Velocity comparison with EGMS (results/egms_comparison.json/.png). Runs only when
+    # egms_key is set.
+    - name: compare
+      inputs:
+        artifacts:
+          - name: psi-config
+            path: /work/input/config/psi.yaml
+            s3: {key: "{{workflow.parameters.psi_config_key}}"}
+          - name: egms
+            path: /work/input/egms/egms.parquet
+            s3: {key: "{{workflow.parameters.egms_key}}"}
+      outputs:
+        artifacts:
+          - name: psi-results
+            path: /work/processed/psi/results
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/processed/psi/results"
+            archive:
+              none: {}
+      container:
+        image: "{{workflow.parameters.psi_image}}"
+        command:
+          - /usr/local/bin/_entrypoint.sh
+          - bash
+          - -c
+          - |
+            # The log wrapper of the snap step, without its SNAP part.
+            set -o pipefail
+            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
+            ( max=0
+              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+              while :; do
+                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
+                sleep 60 & nap=$!
+                wait "$nap"
+              done ) &
+            sampler=$!
+            echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
+            "$@" 2>&1 | tee -a "$0"
+            status=$?
+            kill "$sampler" 2>/dev/null
+            exit "$status"
+        env:
+          - name: PEAK_FILE
+            value: /work/logs/peak_compare.bytes
+          - name: TMPDIR
+            value: /work/tmp
+        args:
+          - /work/logs/argo_compare.log
+          - python
+          - -m
+          - snap_stamps
+          - run
+          - /work/input/config/psi.yaml
+          - --steps
+          - compare
+        resources:
+          requests: {cpu: "2", memory: 8Gi}
+          limits: {cpu: "2", memory: 8Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+    # Exit handler (spec.onExit): runs after the DAG, also when a step failed.
+    # Measures the disk use of every folder on the shared volume and writes
+    # logs/storage_report.txt and .json (also printed to the pod log).
+    # Uses the downloader image only because it has Python, du and df.
+    - name: storage-report
+      outputs:
+        artifacts:
+          # All of /work/logs: the storage report, the console log of every step
+          # (argo_<step>.log) and the logs of failed SNAP dates, which stay readable
+          # after the workflow is deleted.
+          - name: step-logs
+            path: /work/logs
+            optional: true
+            s3:
+              key: "{{workflow.parameters.s3_output_prefix}}/{{workflow.name}}/logs"
+            archive:
+              none: {}
+      script:
+        image: "{{workflow.parameters.downloader_image}}"
+        command: [/usr/local/bin/_entrypoint.sh, python]
+        env:
+          - name: WORKFLOW_NAME
+            value: "{{workflow.name}}"
+          - name: WORKFLOW_STATUS
+            value: "{{workflow.status}}"
+        source: |
+          """Storage report: disk use of the inputs and of the folders of the PSI run."""
+          import datetime
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          WORK = Path("/work")
+          LOG_DIR = WORK / "logs"
+          RUN_DIR = WORK / "processed" / "psi"
+          BYTES_PER_GB = 1e9
+          INPUT_FOLDERS = ("slc", "orbits", "dem", "config", "egms")
+          # Folders of the run whose subfolders are listed as well.
+          DETAILED_RUN_FOLDERS = ("snap", "stamps")
+          PATCH_PREFIX = "PATCH_"  # StaMPS patches: summed into one line
+          PEAK_STEPS = ("snap", "prep", "stamps", "export")
+
+
+          def disk_use(paths):
+              """Bytes used by files or folders (du; symlinks are not followed), or None if none exists."""
+              existing = [str(path) for path in paths if path.exists()]
+              if not existing:
+                  return None
+              result = subprocess.run(["du", "-scb", *existing], capture_output=True, text=True)
+              return int(result.stdout.splitlines()[-1].split()[0]) if result.stdout else None
+
+
+          def read_peak(step):
+              """Peak volume usage recorded by a step's wrapper, or None."""
+              try:
+                  return int((LOG_DIR / f"peak_{step}.bytes").read_text().strip())
+              except (OSError, ValueError):
+                  return None
+
+
+          def children(path):
+              """Sorted entries of a folder (no symlinks)."""
+              if not path.is_dir():
+                  return []
+              return sorted(p for p in path.iterdir() if not p.is_symlink())
+
+
+          def gb(value):
+              return "-" if value is None else f"{value / BYTES_PER_GB:9.2f} GB"
+
+
+          # (key in the JSON, label in the text report, paths, note)
+          entries = []
+          slc_dirs = [p for p in children(WORK / "input" / "slc") if p.is_dir()]
+          zip_count = sum(len(list((p / "burst_zips").glob("*.zip"))) for p in slc_dirs)
+          safe_count = sum(len(list(p.glob("*.SAFE"))) for p in slc_dirs)
+          for name in INPUT_FOLDERS:
+              note = f"{zip_count} burst zips, {safe_count} SAFE" if name == "slc" else ""
+              entries.append((f"input/{name}", f"input/{name}", [WORK / "input" / name], note))
+          entries.append(("processed/psi", "processed/psi", [RUN_DIR], ""))
+          for entry in children(RUN_DIR):
+              entries.append((f"processed/psi/{entry.name}", f"  {entry.name}", [entry], ""))
+              if entry.name not in DETAILED_RUN_FOLDERS:
+                  continue
+              patches = [p for p in children(entry) if p.name.startswith(PATCH_PREFIX)]
+              for sub in children(entry):
+                  if sub.is_dir() and not sub.name.startswith(PATCH_PREFIX):
+                      entries.append((f"processed/psi/{entry.name}/{sub.name}", f"    {sub.name}", [sub], ""))
+              if patches:
+                  entries.append((f"processed/psi/{entry.name}/{PATCH_PREFIX}*", f"    {PATCH_PREFIX}*", patches,
+                                  f"{len(patches)} patches"))
+
+          sizes = {key: disk_use(paths) for key, _, paths, _ in entries}
+          peaks = {step: read_peak(step) for step in PEAK_STEPS}
+          volume = shutil.disk_usage(WORK)
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          workflow = os.environ.get("WORKFLOW_NAME", "")
+          status = os.environ.get("WORKFLOW_STATUS", "")
+
+          lines = [f"Storage report  {workflow}  status: {status}  ({now})", ""]
+          for key, label, _, note in entries:
+              lines.append(f"{label:<34}{gb(sizes[key])}   {note}".rstrip())
+          lines += ["", "Peak volume usage while the step ran (sampled every 60 s):"]
+          for step in PEAK_STEPS:
+              lines.append(f"  {step:<32}{gb(peaks[step])}")
+          lines += [
+              "",
+              f"{'volume used / size':<34}{gb(volume.used)} / {volume.total / BYTES_PER_GB:.0f} GB",
+          ]
+          report = "\n".join(lines)
+          print(report)
+
+          LOG_DIR.mkdir(parents=True, exist_ok=True)
+          (LOG_DIR / "storage_report.txt").write_text(report + "\n")
+          (LOG_DIR / "storage_report.json").write_text(json.dumps({
+              "workflow": workflow,
+              "status": status,
+              "created_utc": now,
+              "sizes_bytes": sizes,
+              "peak_volume_used_bytes": peaks,
+              "volume_bytes": {"used": volume.used, "total": volume.total},
+          }, indent=2) + "\n")
+        resources:
+          requests: {cpu: "1", memory: 2Gi}
+          limits: {cpu: "2", memory: 2Gi}
+        volumeMounts:
+          - name: ephemeral-workdir
+            mountPath: /work
+        imagePullPolicy: Always
+
+  # Both images run as the non-root user "mambauser" (UID/GID 57439);
+  # fsGroup makes the volume writable for that user.
+  securityContext:
+    runAsUser: 57439
+    runAsGroup: 57439
+    fsGroup: 57439
+    runAsNonRoot: true
+
+  volumeClaimTemplates:
+    - metadata:
+        name: ephemeral-workdir
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            # Per date (whole Vienna, IW1 + IW2): burst zips ~0.7 GB and the burst SAFE
+            # folders the downloader also builds ~1.2 GB (6 bursts each), SNAP export
+            # ~0.3 GB; plus the PSI run: ~105 GB in total for 2020-2024 (README of
+            # PSI_pipeline, "Whole Vienna"). 2020-2024 (~210 dates): ~0.5 TB.
+            # 2019-2026 (~380 dates): ~0.9 TB. The rest is room for dates that stay
+            # ~8 GB complete products. The storage report shows the real numbers.
+            storage: 1500Gi
+        storageClassName: csi-disk
+
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: node_group
+                operator: In
+                values: [usera]
+  tolerations:
+    - key: hub.jupyter.org_dedicated
+      operator: Equal
+      value: usera
+      effect: NoSchedule
+
+  # Delete the workflow 5 minutes after success. Keep a failed one, its pods (logs)
+  # and its volume for 3 days, so it can be resumed with RETRY: the volume is named
+  # after the workflow, and a retry finds it again and continues on the same data.
+  # Deleting the workflow (by hand or after the 3 days) also deletes the volume,
+  # because the workflow owns it. Until then the whole disk (`storage` above) is
+  # kept, and paid for.
+  ttlStrategy:
+    secondsAfterSuccess: 300
+    secondsAfterFailure: 259200    # 3 days
+  podGC:
+    strategy: OnWorkflowSuccess
+  # Default (OnWorkflowCompletion) deletes the volume as soon as the workflow ends,
+  # also after a failure; then RETRY would start on a new, empty volume.
+  volumeClaimGC:
+    strategy: OnWorkflowSuccess
