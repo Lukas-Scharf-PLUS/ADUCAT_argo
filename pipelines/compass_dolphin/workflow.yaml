@@ -70,6 +70,12 @@ spec:
         value: "2025-02-28"            # inclusive; a 2-month test stack
       - name: slc_bbox
         value: 16.18 48.11 16.59 48.33 # WEST SOUTH EAST NORTH, covers the dolphin bounds
+      # "full": complete SAFE products (S3 keys only). "bursts" downloads only the
+      # bursts covering slc_bbox and needs the CDSE account (keys USERNAME and
+      # PASSWORD in the secret "cdse"), but COMPASS has not been tested with burst
+      # SAFE folders yet, so the default stays "full".
+      - name: slc_mode
+        value: full
       - name: slc_max_threads
         value: "4"                     # CDSE allows 4 connections per user
 
@@ -178,6 +184,8 @@ spec:
           - "{{workflow.parameters.slc_max_threads}}"
           - --threads_per_file
           - "1"
+          - --mode
+          - "{{workflow.parameters.slc_mode}}"
           - --base_path
           - /work/input/slc
         env:
@@ -187,6 +195,13 @@ spec:
           - name: cdse_S3_SECRET
             valueFrom:
               secretKeyRef: {name: cdse, key: S3_SECRET}
+          # CDSE login (email and password), only used with slc_mode=bursts.
+          - name: CDSE_USERNAME
+            valueFrom:
+              secretKeyRef: {name: cdse, key: USERNAME, optional: true}
+          - name: CDSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: cdse, key: PASSWORD, optional: true}
         resources:
           requests: {cpu: "2", memory: 4Gi}
           limits: {cpu: "4", memory: 8Gi}
@@ -414,6 +429,8 @@ spec:
             value: "{{workflow.parameters.end_date}}"
           - name: INSAR_RUN_PLATFORMS
             value: "{{workflow.parameters.platforms}}"
+          - name: INSAR_RUN_SLC_MODE
+            value: "{{workflow.parameters.slc_mode}}"
           - name: INSAR_RUN_DOWNLOADER_IMAGE
             value: "{{workflow.parameters.downloader_image}}"
           - name: INSAR_RUN_COMPASS_DOLPHIN_IMAGE

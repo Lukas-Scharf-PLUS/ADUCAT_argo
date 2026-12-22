@@ -43,7 +43,7 @@ All steps share one volume, mounted at `/work`:
 ├── input/
 │   ├── slc/S1_073_ASC/   .SAFE folders            (download-slc)
 │   ├── orbits/           .EOF files               (download-orbits)
-│   ├── dem/              cop_dem.tif              (input artifact, isce step)
+│   ├── dem/              dem.tif                  (input artifact, isce step)
 │   ├── watermask/        watermask.tif            (input artifact, isce step)
 │   └── config/           pipeline.yaml            (input artifact, isce step)
 ├── processed/            the pipeline's work_dir
@@ -60,8 +60,10 @@ All steps share one volume, mounted at `/work`:
 ```
 
 **Inputs** are files in the artifact bucket. Their keys are the workflow parameters
-`dem_key`, `watermask_key` and `pipeline_config_key`. The DEM and the water mask are
-the same files as in the compass-dolphin pipeline.
+`dem_key`, `watermask_key` and `pipeline_config_key`. By default the DEM and the water
+mask are the same files as in the compass-dolphin pipeline. The DEM is always loaded as
+`dem/dem.tif`, so another DEM only needs another `dem_key` (and the matching
+`dem_vertical_datum` in the config, see below).
 
 **Outputs** are uploaded unpacked to `<s3_output_prefix>/<workflow name>/processed/...`
 and `.../final/`. The workflow name, for example `isce2-dolphin-mintpy-x7k2p`, is unique
@@ -95,7 +97,10 @@ and the peak volume usage of the `isce`, `dolphin` and `mintpy` steps. It is wri
    ```
 
    Upload it again after every change. The workflow reads the bucket copy.
-3. The cluster needs the Kubernetes secret `cdse`, as for the compass-dolphin pipeline.
+3. The cluster needs the Kubernetes secret `cdse` with the keys `S3_KEY` and `S3_SECRET`,
+   and for the default `slc_mode=bursts` also `USERNAME` and `PASSWORD`: the email
+   address and password of your CDSE login, of an account without two-factor
+   authentication (see the main README). Without them, submit with `-p slc_mode=full`.
 4. For the ERA5 tropospheric correction (`mintpy.troposphericDelay.method: pyaps` in the
    config), the cluster needs the Kubernetes secret `cds` with the keys `CDS_URL` and
    `CDS_KEY`, your Copernicus Climate Data Store credentials. MintPy expects
@@ -124,6 +129,24 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
 ```
 
 - `platforms`: satellites to download, `all` (default) or e.g. `S1A`, `"S1C S1D"`.
+- `slc_mode`: `bursts` (default) downloads only the bursts covering `slc_bbox`, about
+  0.7 GB instead of 8 GB per date, and a complete product for a date whose bursts are
+  missing from the catalogue or fail. `full` downloads complete products only and needs
+  only the S3 keys. ISCE2 gives the same stack from both. That was tested with bursts
+  cut from complete products; check the first run with real CDSE bursts (SLC_downloader
+  `tools/compare_with_isce2.py`).
+- `slc_max_retries`: attempts per burst (default `8`; the downloader's own default is 3).
+  CDSE's burst service sometimes fails about half of all requests with HTTP 500 for hours
+  (2026-12-21/22). A date needs all of its bursts, so with 3 attempts a third of the dates
+  then fell back to the 8 GB complete product. 8 attempts wait up to about 10 minutes per burst.
+- `slc_second_pass`: `true` (default) runs the downloader a second time in the same pod if
+  a date fell back to a complete product or failed, with `--replace_full_with_bursts`. It
+  reuses the burst zips of the first pass, downloads only the missing bursts and deletes a
+  complete product once the burst folders of its date are built. A complete product whose
+  bursts fail again stays (ISCE2 handles mixed stacks), and failed dates are retried. After
+  a clean first pass nothing happens. It needs a downloader image with that option; with an
+  older image the step logs a warning and keeps the result of the first pass. Both passes go
+  into `download-slc.log`.
 - `area_name`: name of the area in the point file name and metadata (default `vienna`).
 - `postprocess_exclude`: attribute groups or columns to leave out, separated by spaces.
   The groups are listed in the `mintpy_postprocessing` README.
@@ -133,29 +156,33 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
 
 - **Config paths** must be paths inside the containers (`/work/...`). The download step
   writes to `/work/input/slc/S1_<track, 3 digits>_<ASC|DES>`, which must match `paths.slc_dir`.
-- **DEM datum.** `cop_dem.tif` already holds WGS84 ellipsoid heights. It reads 221.5 m at
+- **DEM datum.** `paths.dem_vertical_datum` must match the DEM loaded with `dem_key`.
+  The default `cop_dem.tif` already holds WGS84 ellipsoid heights. It reads 221.5 m at
   Stephansdom, which is the Copernicus EGM2008 height plus the 44.7 m geoid undulation.
   The config therefore says `dem_vertical_datum: ellipsoid`. With a geoid DEM, for example
   the original Copernicus tiles, set `egm2008`, and the pipeline converts it.
 - **AOI.** `aoi.bbox` is the same area as the dolphin bounds of the compass-dolphin
   pipeline. ISCE2 processes every burst overlapping it, in the swaths whose real
   footprints cover it. dolphin and MintPy only process the AOI itself.
-- **Volume size.** Measured in the 3-burst test, ISCE2 needs about 2.5 GB per date for the
-  coregistered and merged SLCs, plus about 10 GB of full-resolution geometry. Greater
-  Vienna is about twice the bursts, so expect about 8 GB SAFE + 5 GB ISCE2 per date, plus
-  about 20 GB fixed. 2 months fit in the default 300 GB. For a longer period, raise
-  `storage` under `volumeClaimTemplates`. Check the storage report of a first run, because
-  these are estimates.
+- **Volume size.** Measured in the 5-year server run of greater Vienna (209 dates, the
+  settings of `configs/ASC_073/pipeline.yaml`): per date about 6.5 GB ISCE2 and 1.9 GB
+  dolphin, plus about 0.75 GB bursts (8 GB for a date that falls back to the complete
+  product) and about 1.5 GB MintPy (calculated), plus about 10 GB fixed geometry.
+  Nothing is deleted during the run, so the peak is the sum: about 4.1 TB for
+  2019-01 ... 2026-11 (378 dates) with bursts only. Set `storage` under
+  `volumeClaimTemplates` accordingly and check the storage report of the run.
 - **MintPy options.** In the `mintpy` section of `pipeline.yaml`, every key that starts with
   `mintpy.` is an original `smallbaselineApp.cfg` option, passed to MintPy unchanged. Any
   MintPy option can be added there; see the isce2-dolphin-minpty README. An explicit
   `mintpy.reference.date` must be a date of the processed period. The isce step checks
   this before ISCE2 starts. Figures of every MintPy step are in `processed/mintpy/pic/`.
-- **Resources.** isce and dolphin request 8 CPUs and 32 GiB (limit 15 CPUs, 56 GiB, the
-  cluster maximum per container). `isce.num_proc × isce.omp_threads` and
+- **Resources.** isce, dolphin and mintpy use 15 CPUs, the maximum of the cloud machine.
+  isce and dolphin request 32 GiB (limit 56 GiB), mintpy 16 GiB (limit 32 GiB). The
+  config matches the 15 CPUs: `isce.num_proc × isce.omp_threads` = 5 × 3,
   `dolphin.worker_settings.threads_per_worker` and
-  `dolphin.unwrap_options.whirlwind_options.num_threads` in the config match the 8 CPUs.
-  mintpy requests 4 CPUs and 16 GiB.
+  `dolphin.unwrap_options.whirlwind_options.num_threads` = 15 (3 unwraps share them),
+  `mintpy.compute.numWorker` = 15. If a pod stays Pending with "Insufficient cpu", the
+  node has slightly less than 15 CPUs free: lower that step's cpu request (e.g. to 14).
 - **dolphin options.** The `dolphin` section of `pipeline.yaml` uses dolphin's own config
   structure, and every dolphin option can be set there. The isce2-dolphin-minpty file
   `config/dolphin_options_reference.yaml` lists them all. Unwrapping uses whirlwind
@@ -163,9 +190,16 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
 - **Images** default to `latest` with `imagePullPolicy: Always`. Pin `sha-<commit>`
   tags for reproducible runs. The pipeline image records its commit in
   `processed/logs/versions.json` and in the point file's metadata.
-- **Clean-up and retries.** The volume is deleted with the workflow. A failed run is
-  resubmitted from the start, including ISCE2. The uploaded outputs stay in the bucket.
-  One exception: a dolphin pod that Kubernetes kills for lack of memory (`OOMKilled`, exit
+- **Clean-up and resuming.** After a success, the workflow and its volume are deleted after
+  5 minutes. After a failure, both are kept for 3 days (`ttlStrategy.secondsAfterFailure`,
+  `volumeClaimGC: OnWorkflowSuccess`). Within those 3 days, **RETRY** in the Argo UI (or
+  `argo retry <workflow name>`) runs the failed step and the ones after it again on the
+  same volume; finished steps are not repeated. The steps continue where they stopped: the
+  download skips complete files, ISCE2 skips finished run files, dolphin skips finished
+  ministacks. Do not use RESUBMIT for this, it starts a new workflow on an empty volume.
+  After the 3 days, or when you delete the workflow, the volume is deleted as well; the
+  disk is paid for until then. The uploaded outputs stay in the bucket.
+  Automatic restarts: a dolphin pod that Kubernetes kills for lack of memory (`OOMKilled`, exit
   code 137) is started again, at most twice (`retryStrategy` of the dolphin step; needs Argo
   3.2 or newer for `expression`). The volume still exists then, so dolphin continues
   after its finished ministacks. When only the dolphin process is killed, not the whole
@@ -173,8 +207,10 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   `pipeline.yaml`, default 3). Both only help while phase linking runs; see the
   isce2-dolphin-mintpy README, "3. dolphin", paragraph "Memory".
 - **Memory of dolphin.** Before dolphin starts, the pipeline estimates the memory peak of
-  phase linking and stops if it is above 80 % of the pod's limit, with a suggested
-  `block_shape`. dolphin's memory use is logged every 60 s to
+  phase linking and stops if it is above `dolphin_run.memory_gb` (55 GB in this config;
+  without it 80 % of the pod's limit), with a suggested `block_shape`. The budget does not
+  limit dolphin while it runs. dolphin's memory use is logged every 60 s to
   `processed/logs/dolphin_memory.tsv` (uploaded with the logs). With this config
-  (strides 1 x 1, half window 20 x 5, 256 x 256 blocks) one block needs about 18 GB from
-  the 11th ministack on; 128 x 128 blocks would need about 5 GB.
+  (strides 1 x 1, half window 7 x 3, 512 x 512 blocks, ministacks of 20) the estimate is
+  about 24 GB, for 5 years as for 2019-2026, because a ministack never holds more than
+  20 new plus 10 compressed SLCs; 256 x 256 blocks would need about 9 GB.

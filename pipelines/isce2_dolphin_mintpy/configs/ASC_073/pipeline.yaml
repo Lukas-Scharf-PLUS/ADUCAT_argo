@@ -1,5 +1,12 @@
 # isce2-dolphin-mintpy config for the Argo pipeline: Vienna, ascending track 73.
 #
+# Processing settings: those of the current best full-scene product, the 5-year
+# server run 2020-01-06 ... 2024-12-28 (ADUCAT/isce2-dolphin-mintpy/results/
+# S1_073_ASC_full_mintpy/reference, = sweep 4 full_reference, base config
+# pipeline_infra_full.yaml; reasons in configs/sweep_decision_log.md).
+# Only the paths and the CPU/memory settings differ: they are fitted to the pods of
+# this workflow and do not change the results. Those lines say what the server used.
+#
 # Every path is a path inside the containers. The workflow loads the inputs to
 # these paths and all steps share the volume mounted at /work.
 # Upload this file to the bucket at the key given by the workflow parameter
@@ -10,10 +17,14 @@ paths:
   # The SLC download step writes to /work/input/slc/S1_<track>_<ASC|DES>/.
   slc_dir: /work/input/slc/S1_073_ASC
   orbit_dir: /work/input/orbits
-  # Same DEM as the compass-dolphin pipeline. cop_dem.tif already contains
-  # WGS84 ELLIPSOID heights (checked: 221.5 m at Stephansdom = Copernicus EGM2008
-  # height + 44.7 m geoid). Do NOT set egm2008 here, that would add 45 m twice.
-  dem_file: /work/input/dem/cop_dem.tif
+  # The workflow loads the DEM chosen with its parameter dem_key to this path,
+  # whatever the file is called in the bucket. dem_vertical_datum must match that DEM.
+  # The best run used vienna_bevdsm_cop30_ellipsoid_10m.tif (BEV DSM 10 m, filled with
+  # Copernicus 30 m, WGS84 ellipsoid heights): set dem_key to that file for the same
+  # geometry. The workflow's default cop_dem.tif also holds ellipsoid heights (221.5 m at
+  # Stephansdom = Copernicus EGM2008 height + 44.7 m geoid). Do NOT set egm2008 for
+  # either of them, that would add 45 m twice.
+  dem_file: /work/input/dem/dem.tif
   dem_vertical_datum: ellipsoid
   # ISCE2, crop, dolphin and MintPy write below this folder; the postprocess
   # step reads it as its --run-dir.
@@ -23,29 +34,36 @@ aoi:
   # Same area as the dolphin bounds of the compass-dolphin pipeline
   # [south, north, west, east]. ISCE2 processes all bursts overlapping it.
   bbox: [48.1162927662246176, 48.3251054142921816, 16.1792116578268050, 16.5896908084970605]
-  buffer_m: 30
+  buffer_m: 200
 
 water_mask:
   # Same water mask as the compass-dolphin pipeline (1 = land, 0 = water).
   file: /work/input/watermask/watermask.tif
   water_value: 0
   max_water_fraction: 0.8
-  use_in_dolphin: true
+  # false: dolphin processes water pixels too. Masking water in dolphin did not fix the
+  # NE-bank jumps (sweep 3). The mask is still made in the crop step and gives the
+  # is_water column of the point file.
+  use_in_dolphin: false
 
 isce:
   reference_date: null           # null: first date of the stack
+  swaths: null                   # null: the swaths whose footprints cover the AOI
   polarization: vv
   coregistration: NESD
+  esd_coherence_threshold: 0.85
+  num_overlap_connections: 3
   # num_proc commands of a run file in parallel, each with omp_threads threads;
-  # num_proc x omp_threads should match the CPU request of the isce step (8).
-  num_proc: 4
-  num_proc4topo: 4
-  omp_threads: 2
+  # num_proc x omp_threads should match the CPU request of the isce step (15).
+  # (Server: 8 x 4 threads.)
+  num_proc: 5
+  num_proc4topo: 5
+  omp_threads: 3
 
 # Who turns the interferograms into a time series; affects the dolphin AND the mintpy step:
 #   mintpy  = MintPy network inversion (with unwrapping error correction)
 #   dolphin = dolphin's own time series; MintPy only applies the corrections
-inversion: mintpy
+inversion: dolphin
 
 dolphin:
   # dolphin's own config structure (same names and nesting as a dolphin YAML). Every
@@ -53,74 +71,91 @@ dolphin:
   # The pipeline sets the SLC list, work directory, water mask and wavelength itself.
   output_options:
     strides: {x: 1, y: 1}        # if x:1 and y:1, about 4 m x 14 m output pixels
+  ps_options:
+    amp_dispersion_threshold: 0.25
   phase_linking:
-    ministack_size: 15
-    half_window: {x: 20, y: 5}
+    ministack_size: 20
+    half_window: {x: 7, y: 3}
+    shp_method: glrt
+    mask_input_ps: true
   interferogram_network:
-    max_bandwidth: 3
+    max_bandwidth: 6             # each date with its 6 nearest neighbours
   unwrap_options:
     # Same unwrapper as the compass-dolphin pipeline (whirlwind-insar 0.10.0).
     unwrap_method: whirlwind
-    # Not -1 (auto): auto starts CPUs // 4 unwraps, counted on the whole node, not on
-    # the 8 CPUs of the dolphin pod. Each unwrap uses about 4 threads.
-    n_parallel_jobs: 2
+    run_interpolation: true
+    # Not -1 (auto, as on the server): auto starts CPUs // 4 unwraps, counted on the
+    # whole node, not on the 15 CPUs of the dolphin pod. Each unwrap uses about 4 threads.
+    n_parallel_jobs: 3
     whirlwind_options:
-      num_threads: 8             # CPU request of the dolphin step, shared by both unwraps
+      num_threads: 15            # CPU request of the dolphin step, shared by the 3 unwraps (server: 16)
     snaphu_options:              # only used with unwrap_method: snaphu
       ntiles: [2, 2]             # the whole of Vienna unwraps faster in tiles
+  timeseries_options:
+    method: L1
   worker_settings:
-    threads_per_worker: 8        # CPU request of the dolphin step
+    threads_per_worker: 15       # CPU request of the dolphin step (server: 8)
     gpu_enabled: false
     n_parallel_bursts: 1
+    # Results do not depend on the block size (bit-identical in the memory test).
+    # Memory estimate for 5 years (up to 29 SLCs per ministack): about 23 GB with 512 x 512,
+    # about 9 GB with 256 x 256.
     block_shape:
-      - 256
-      - 256
+      - 512
+      - 512
+
+dolphin_run:
+  # How the pipeline runs dolphin; none of these options changes dolphin's results.
+  # Budget for the memory check before dolphin starts: it stops (and suggests a smaller
+  # block_shape) if the estimate of phase linking is larger. null: 80 % of the pod's limit
+  # (56 Gi = 60.1 GB -> 48.1 GB). This does not limit dolphin while it runs.
+  memory_gb: 55
+  # Start dolphin again (up to 3 times) if it is killed for lack of memory during
+  # phase linking; it continues after the finished ministacks.
+  max_restarts: 3
+  memory_log_interval_s: 60      # seconds between two lines of logs/dolphin_memory.tsv
 
 subpixel:
-  # Optional sub-pixel position of the PS from the SLC amplitudes (runs in the dolphin
-  # step of the workflow, after dolphin). true writes processed/subpixel/*.tif
-  # (offsets, their spread over the dates, on_peak flag, lat/lon/height per PS);
+  # Sub-pixel position of the PS from the SLC amplitudes (runs in the dolphin step of the
+  # workflow, after dolphin). true writes processed/subpixel/*.tif (offsets, their spread
+  # over the dates, on_peak flag, lat/lon/height per PS), and the point file gets the
+  # lon_subpixel/lat_subpixel columns; needed to assign points to structures (sweep 2).
   # false skips it and the run is the same as without this section.
-  # Needs a pipeline image that knows this option (isce2-dolphin-minpty with subpixel.py);
-  # older images stop with "Unknown config section(s): ['subpixel']".
-  enabled: false
+  enabled: true
 
 mintpy:
   # --- pipeline options ---
-  dolphin_temporal_coherence_threshold: 0.6
+  # Pixels with a lower dolphin phase-linking temporal coherence are masked.
+  dolphin_temporal_coherence_threshold: 0.8
 
   # --- MintPy options ---
   # Original smallbaselineApp.cfg names, ordered by processing step. They are written
   # unchanged to processed/mintpy/isce_dolphin_mintpy.cfg, like a custom MintPy template.
   # Every smallbaselineApp.cfg option can be added here; options not listed keep MintPy's
   # default. Misspelled names stop the run. Quote yes/no.
+  # With inversion: dolphin, MintPy runs no network inversion and no unwrapping error
+  # correction, so mintpy.unwrapError.* and mintpy.networkInversion.* have no effect.
 
   ## computing resources
   mintpy.compute.cluster: local
-  # "all" counts the cores of the whole node, not the 4-8 CPUs of the mintpy pod. If the
-  # step is slow from CPU throttling, set the number of pod CPUs (e.g. 8) instead.
-  mintpy.compute.numWorker: all
-  mintpy.compute.maxMemory: 16               # GB; the mintpy pod requests 16 GiB (limit 32 GiB)
-  ## reference_point
-  mintpy.reference.lalo: 48.19767391928604, 16.325432508158606
-  ## correct_unwrap_error
-  mintpy.unwrapError.method: bridging+phase_closure
-  ## invert_network
-  mintpy.networkInversion.maskDataset: "no"
-  mintpy.networkInversion.minTempCoh: 0.7
+  # The CPUs of the mintpy pod (15). Not "all": that counts the cores of the whole node.
+  mintpy.compute.numWorker: 15
+  mintpy.compute.maxMemory: 16               # GB; the mintpy pod requests 16 GiB (limit 32 GiB); server: 64
+  ## reference_point: Radetzkyplatz
+  mintpy.reference.lalo: 48.2101, 16.3883
   ## correct_troposphere
-  # ERA5 tropospheric correction. The workflow writes the CDS credentials from the
-  # Kubernetes secret `cds` (CDS_URL, CDS_KEY). Without that secret, set "no".
+  # ERA5 tropospheric correction (kept after sweep 5: velocities unchanged, noise beyond
+  # ~10 km 5-13 % lower). The workflow writes the CDS credentials from the Kubernetes
+  # secret `cds` (CDS_URL, CDS_KEY) and sets the weather folder. Without that secret, set "no".
   mintpy.troposphericDelay.method: pyaps
   mintpy.troposphericDelay.weatherModel: ERA5
-  ## deramp
-  mintpy.deramp: quadratic
+  ## deramp: no ramp removal (sweep 1)
+  mintpy.deramp: "no"
   ## correct_topography
   mintpy.topographicResidual: "yes"
   ## reference_date
-  # Must be an acquisition date of the processed period; this is checked before ISCE2
-  # starts. The workflow's default period (2025-01-01 ... 2025-02-28) does NOT contain
-  # 20220101: for that period use "auto" or a 2025 acquisition date.
+  # "auto" or an acquisition date of the processed period; a date is checked before
+  # ISCE2 starts.
   mintpy.reference.date: "auto"
   ## geocode
   # The point file is built from the radar-coordinate files (inputs/geometryRadar.h5),

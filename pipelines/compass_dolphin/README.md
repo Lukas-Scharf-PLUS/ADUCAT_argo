@@ -125,7 +125,8 @@ GSLCs have already been uploaded, and COMPASS does not have to be repeated.
    Upload them again after every change; the workflow reads the bucket copy, not
    this repository.
 3. The cluster needs the Kubernetes secret `cdse` with the keys `S3_KEY` and
-   `S3_SECRET` (CDSE S3 credentials, used by the download steps).
+   `S3_SECRET` (CDSE S3 credentials, used by the download steps). With
+   `slc_mode=bursts` it also needs `USERNAME` and `PASSWORD` (see the main README).
 
 ### Submit
 
@@ -147,6 +148,9 @@ argo submit pipelines/compass_dolphin/workflow.yaml -p platforms=S1A \
 ```
 
 - `platforms`: satellites to download, `all` (default) or e.g. `S1A`, `"S1C S1D"`.
+- `slc_mode`: `full` (default) downloads complete SAFE products. `bursts` downloads
+  only the bursts covering `slc_bbox` (about 1.2 GB instead of 8 GB per date), but
+  COMPASS has not been tested with burst SAFE folders yet.
 - `postprocess_exclude`: attribute groups or columns to leave out of the point
   file, separated by spaces. Empty (default) writes all attributes. The groups
   are listed in the `dolphin_postprocessing` README (`--exclude`).

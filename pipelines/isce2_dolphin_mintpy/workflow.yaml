@@ -10,9 +10,12 @@
 # - mintpy:      network inversion, corrections and geocoding.
 # - postprocess: one GeoParquet point file (mintpy_postprocessing).
 # isce, dolphin and mintpy are separate steps of the same image, so the log and
-# the uploaded output of each stage are separate. The volume is deleted with the
-# workflow: a failed run is resubmitted from the start. Only a dolphin pod killed
-# for lack of memory is restarted within the run (retryStrategy of the dolphin step).
+# the uploaded output of each stage are separate. After a failure the workflow and
+# its volume are kept for 3 days (ttlStrategy, volumeClaimGC): RETRY in the Argo UI
+# (or `argo retry <name>`) runs the failed step and the ones after it again on the
+# same volume, so finished steps are not repeated. After a success, or 3 days after
+# a failure, the volume is deleted with the workflow. A dolphin pod killed for lack
+# of memory is also restarted automatically (retryStrategy of the dolphin step).
 #
 # All steps share one volume (ephemeral-workdir, mounted at /work):
 #
@@ -56,18 +59,44 @@ spec:
       - name: platforms
         value: all
       - name: start_date
-        value: "2025-01-01"
+        value: "2019-01-01"
       - name: end_date
-        value: "2025-02-28"            # inclusive; a 2-month test stack
+        value: "2026-11-01"          
       - name: slc_bbox
         value: 16.18 48.11 16.59 48.33 # WEST SOUTH EAST NORTH, covers the AOI in the config
+      # "bursts": only the bursts covering slc_bbox (~0.7 GB per date for Vienna
+      # IW1+IW2 instead of ~8 GB), complete products for dates without them. Needs
+      # the CDSE account (keys USERNAME and PASSWORD in the secret "cdse").
+      # "full": complete products only, with the S3 keys alone.
+      - name: slc_mode
+        value: bursts
       - name: slc_max_threads
         value: "4"                     # CDSE allows 4 connections per user
+      # Attempts per burst (and per file of a complete product). On 2026-12-21/22
+      # the burst service failed about half of all requests with HTTP 500 for many
+      # hours. With 3 attempts a third of the dates then fell back to the ~8 GB
+      # complete product, because a date needs all of its bursts. 8 attempts wait
+      # up to ~10 min per burst (5 s doubling to 300 s).
+      - name: slc_max_retries
+        value: "8"
+      # "true": if the inventory lists a date that fell back to a complete product
+      # or failed, the download step runs the downloader a second time with
+      # --replace_full_with_bursts. It reuses the burst zips of the first pass,
+      # fetches only the missing bursts, and deletes a complete product once the
+      # burst folders of its date are built; if the bursts fail again, the complete
+      # product stays. Failed dates are retried. No effect after a clean first
+      # pass. Needs an SLC_downloader image with that option; an older image skips
+      # the second pass with a warning.
+      - name: slc_second_pass
+        value: "false"
 
       # --- inputs from the bucket (keys in the artifact repository bucket) ---
-      # Same DEM and water mask as the compass-dolphin pipeline.
+      # Default: the same DEM and water mask as the compass-dolphin pipeline.
+      # The DEM is loaded as /work/input/dem/dem.tif whatever its key, so another
+      # DEM only needs another dem_key. Its height datum must match
+      # paths.dem_vertical_datum in the pipeline config (cop_dem.tif: ellipsoid).
       - name: dem_key
-        value: WP5_Infrastructure_and_Underground_Safety/DEM/cop_dem.tif
+        value: WP5_Infrastructure_and_Underground_Safety/DEM/vienna_bevdsm_cop30_ellipsoid_10m.tif
       - name: watermask_key
         value: WP5_Infrastructure_and_Underground_Safety/Watermask/watermask.tif
       - name: pipeline_config_key
@@ -136,12 +165,33 @@ spec:
         image: "{{workflow.parameters.downloader_image}}"
         # `command` replaces the image ENTRYPOINT; _entrypoint.sh activates the
         # micromamba environment, so it has to stay in front of bash/python.
-        # bash gets the log file as $0 and the command as "$@" (see the header).
+        # bash gets the log file as $0 and the downloader command as "$@".
+        # The second pass (slc_second_pass) runs the same command with
+        # --replace_full_with_bursts; both passes go into the same log, and the
+        # step's exit code is that of the last pass that ran.
         command:
           - /usr/local/bin/_entrypoint.sh
           - bash
           - -c
-          - 'set -o pipefail; mkdir -p "$(dirname "$0")"; "$@" 2>&1 | tee "$0"'
+          - |
+            set -o pipefail
+            mkdir -p "$(dirname "$0")"
+            {
+              "$@"; status=$?
+              if [ "$status" -ne 2 ] && [ "$SLC_SECOND_PASS" = true ] &&
+                 grep -qsE ',full \(fallback\),|,failed,' /work/input/slc/*/inventory/acquisitions.csv; then
+                echo "=== Second pass: bursts for the dates that fell back to complete products or failed ==="
+                "$@" --replace_full_with_bursts; second=$?
+                # The first pass ran with the same parameters and credentials, so exit 2
+                # here means an image without --replace_full_with_bursts: keep pass 1.
+                if [ "$second" -eq 2 ]; then
+                  echo "WARNING: the second pass did not start (exit 2); keeping the result of the first pass"
+                else
+                  status=$second
+                fi
+              fi
+              exit "$status"
+            } 2>&1 | tee "$0"
         args:
           - /work/logs/download-slc.log
           - python
@@ -164,15 +214,29 @@ spec:
           - "{{workflow.parameters.slc_max_threads}}"
           - --threads_per_file
           - "1"
+          - --max_retries
+          - "{{workflow.parameters.slc_max_retries}}"
+          - --mode
+          - "{{workflow.parameters.slc_mode}}"
           - --base_path
           - /work/input/slc
         env:
+          - name: SLC_SECOND_PASS
+            value: "{{workflow.parameters.slc_second_pass}}"
           - name: cdse_S3_KEY
             valueFrom:
               secretKeyRef: {name: cdse, key: S3_KEY}
           - name: cdse_S3_SECRET
             valueFrom:
               secretKeyRef: {name: cdse, key: S3_SECRET}
+          # CDSE login (email and password) for the burst download. optional:
+          # slc_mode=full also starts without these keys in the secret.
+          - name: CDSE_USERNAME
+            valueFrom:
+              secretKeyRef: {name: cdse, key: USERNAME, optional: true}
+          - name: CDSE_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: cdse, key: PASSWORD, optional: true}
         resources:
           requests: {cpu: "2", memory: 4Gi}
           limits: {cpu: "4", memory: 8Gi}
@@ -227,7 +291,7 @@ spec:
       inputs:
         artifacts:
           - name: dem
-            path: /work/input/dem/cop_dem.tif
+            path: /work/input/dem/dem.tif
             s3: {key: "{{workflow.parameters.dem_key}}"}
           - name: watermask
             path: /work/input/watermask/watermask.tif
@@ -294,8 +358,10 @@ spec:
           - isce
           - crop
         resources:
-          # num_proc x omp_threads in the pipeline config = 4 x 2 = 8 CPUs.
-          requests: {cpu: "8", memory: 32Gi}
+          # 15 CPUs = the maximum of the cloud machine; num_proc x omp_threads in the
+          # pipeline config = 5 x 3 = 15. If the pod stays Pending with "Insufficient cpu",
+          # the node has slightly less free: lower the cpu request (e.g. to "14").
+          requests: {cpu: "15", memory: 32Gi}
           limits: {cpu: "15", memory: 56Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -381,8 +447,10 @@ spec:
           # Skipped (one log line) unless subpixel.enabled is true in pipeline.yaml.
           - subpixel
         resources:
-          # threads_per_worker in the pipeline config = 8.
-          requests: {cpu: "8", memory: 32Gi}
+          # 15 CPUs = the maximum of the cloud machine; threads_per_worker and
+          # whirlwind_options.num_threads in the pipeline config = 15 (see the isce step
+          # if the pod stays Pending).
+          requests: {cpu: "15", memory: 32Gi}
           limits: {cpu: "15", memory: 56Gi}
         volumeMounts:
           - name: ephemeral-workdir
@@ -469,8 +537,10 @@ spec:
             chmod 600 "$HOME/.cdsapirc"; fi;
             exec python -m isce_dolphin_mintpy run /work/input/config/pipeline.yaml --steps mintpy
         resources:
-          requests: {cpu: "4", memory: 16Gi}
-          limits: {cpu: "8", memory: 32Gi}
+          # 15 CPUs = the maximum of the cloud machine; mintpy.compute.numWorker in the
+          # pipeline config = 15 (see the isce step if the pod stays Pending).
+          requests: {cpu: "15", memory: 16Gi}
+          limits: {cpu: "15", memory: 32Gi}
         volumeMounts:
           - name: ephemeral-workdir
             mountPath: /work
@@ -516,6 +586,8 @@ spec:
             value: "{{workflow.parameters.end_date}}"
           - name: INSAR_RUN_PLATFORMS
             value: "{{workflow.parameters.platforms}}"
+          - name: INSAR_RUN_SLC_MODE
+            value: "{{workflow.parameters.slc_mode}}"
           - name: INSAR_RUN_DOWNLOADER_IMAGE
             value: "{{workflow.parameters.downloader_image}}"
           - name: INSAR_RUN_PIPELINE_IMAGE
@@ -683,11 +755,7 @@ spec:
         accessModes: [ReadWriteOnce]
         resources:
           requests:
-            # Per date: ~8 GB SAFE + ~5 GB ISCE2 (coregistered and merged SLCs
-            # of ~6 bursts for Vienna IW1+IW2), plus ~20 GB fixed geometry
-            # (estimates from a 3-burst test). 2 months (5-10 dates) fit in
-            # 300 GB; raise for longer periods (see the storage report).
-            storage: 300Gi
+            storage: 5000Gi
         storageClassName: csi-disk
 
   affinity:
@@ -704,10 +772,18 @@ spec:
       value: usera
       effect: NoSchedule
 
-  # Delete the workflow 5 minutes after success; keep a failed one for 2 hours
-  # so its logs can be inspected.
+  # Delete the workflow 5 minutes after success. Keep a failed one, its pods (logs)
+  # and its volume for 3 days, so it can be resumed with RETRY: the volume is named
+  # after the workflow, and a retry finds it again ("pvc already exists. Workflow is
+  # re-trying" in the controller log) and continues on the same data. Deleting the
+  # workflow (by hand or after the 3 days) also deletes the volume, because the
+  # workflow owns it. Until then the whole disk (`storage` above) is kept, and paid for.
   ttlStrategy:
     secondsAfterSuccess: 300
-    secondsAfterFailure: 7200
+    secondsAfterFailure: 259200    # 3 days
   podGC:
+    strategy: OnWorkflowSuccess
+  # Default (OnWorkflowCompletion) deletes the volume as soon as the workflow ends,
+  # also after a failure; then RETRY would start on a new, empty volume.
+  volumeClaimGC:
     strategy: OnWorkflowSuccess

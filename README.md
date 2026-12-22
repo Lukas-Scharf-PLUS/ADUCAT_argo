@@ -50,7 +50,13 @@ config again after every change, as described in each pipeline's README.
 - The images must be published on ghcr.io. Each repository's GitHub workflow does
   this on a push to `main`.
 - The cluster needs the Kubernetes secret `cdse` with the keys `S3_KEY` and
-  `S3_SECRET`, the CDSE S3 credentials used by the download steps.
+  `S3_SECRET`, the CDSE S3 credentials used by the download steps. The burst
+  download (`slc_mode=bursts`, the default of the isce2-dolphin-mintpy pipeline)
+  also needs the keys `USERNAME` and `PASSWORD`: the email address and password
+  you use to log in at dataspace.copernicus.eu. The burst service accepts only a
+  login token of that account, not the S3 keys or `CLIENT_ID`/`CLIENT_SECRET`.
+  The downloader cannot enter a two-factor code, so use an account without
+  two-factor authentication. Without these two keys, use `slc_mode=full`.
 - All images run as the non-root user `mambauser` (UID/GID 57439). The workflows'
   `securityContext` with `fsGroup: 57439` makes the shared volume writable.
 - Successful workflows are deleted after 5 minutes and failed ones after 2 hours
