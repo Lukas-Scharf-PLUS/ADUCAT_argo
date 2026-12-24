@@ -189,10 +189,10 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p orbit_state=descendi
   download and ISCE2 about 1.6 times as long as for 5 years; volume about 3.9 TB (see
   "Volume size"). In IW3 the AOI is about 20 % wider in radar pixels, so tracks 146 and
   124 need somewhat more time, disk and memory.
-- **Before the first 2019-2026 run**, the pipeline image needs the date-by-date
-  conversion of dolphin's time series (see "Resources"); without it the mintpy step runs
-  out of memory. Runs can be submitted earlier: the mintpy step pulls the image when it
-  starts, about 3 days after the submission.
+- **Pipeline image.** The mintpy step needs an `isce2-dolphin-mintpy` image with the
+  conversion of dolphin's time series a few dates at a time (see "Resources"); an older
+  image runs out of memory there. The step pulls the image when it starts, about 3 days
+  after the submission.
 
 ## Configuration notes
 
@@ -234,12 +234,13 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p orbit_state=descendi
   isce.omp_threads` = 5 × 3, `dolphin.worker_settings.threads_per_worker` and
   `dolphin.unwrap_options.whirlwind_options.num_threads` = 15 (3 unwraps share them),
   `mintpy.compute.numWorker` = 14, and the memory: `dolphin_run.memory_gb` 38,
-  `mintpy.compute.maxMemory` 30. MintPy's own steps work in blocks. The pipeline's
-  conversion of dolphin's time series does not: it holds the whole series twice at the
-  same time (its array plus MintPy's copy in `write2hdf5`), 2 x dates x pixels x 4 bytes.
-  For all of Vienna that is 31 GB with 211 dates, which fits, but about 50 GB with
-  2019-01 to 2026-04 (about 345 dates), which does not. TODO: write the series date by date in
-  isce2-dolphin-mintpy before running 2019-2026. The postprocess step requests 32 GiB
+  `mintpy.compute.maxMemory` 30. MintPy's own steps work in blocks, and so do the
+  pipeline's conversion and re-referencing of dolphin's time series since the
+  isce2-dolphin-mintpy commit "Write dolphin's time series for MintPy a few dates at a
+  time" (2026-12-24): under 1 GB for all of Vienna, whatever the number of dates. Images
+  from before held the whole series twice (2 x dates x pixels x 4 bytes): 32 GB with
+  211 dates, which fits, but about 52 GB with 2019-01 to 2026-04 (about 345 dates), which
+  does not. The postprocess step requests 32 GiB
   (2 CPUs): a block of 256 radar rows needs about 20 bytes per point and date plus 2-3 GB,
   so 32 GiB fits 2019-01 to 2026-04 with up to about 4.5 million points per block
   (16 GiB only about 2 million). It cannot run next to a big step either. If a pod still stays Pending, lower the request that the

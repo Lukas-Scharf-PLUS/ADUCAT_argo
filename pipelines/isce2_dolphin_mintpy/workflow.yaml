@@ -554,14 +554,12 @@ spec:
         resources:
           # mintpy.compute.numWorker in the pipeline config = 14; maxMemory 30 GB fits
           # in the 40 Gi (why the request is 14 and the memory 40 Gi: see the isce step).
-          # MintPy's own steps work in blocks. The pipeline's conversion of dolphin's
-          # time series does not: it holds the whole series twice at the same time (its
-          # array plus MintPy's copy in write2hdf5), 2 x dates x pixels x 4 bytes. For
-          # all of Vienna (2068 x 8821 pixels) that is 31 GB with 211 dates (fits) but
-          # about 50 GB with 2019-01 ... 2026-04 (about 345 dates), which does not fit 40 Gi.
-          # TODO: write the series date by date in isce2-dolphin-mintpy
-          # (mintpy_inputs.write_dolphin_timeseries, mintpy_step.reference_timeseries_to_stack_point)
-          # before running 2019-2026.
+          # MintPy's own steps work in blocks. The pipeline's conversion and
+          # re-referencing of dolphin's time series work a few dates at a time (under
+          # 1 GB for all of Vienna) since the isce2-dolphin-mintpy commit "Write
+          # dolphin's time series for MintPy a few dates at a time" (2026-12-24). Images
+          # from before held the whole series twice: 32 GB with 211 dates, about 52 GB
+          # with 2019-01 ... 2026-04 (about 345 dates), more than 40 Gi.
           requests: {cpu: "14", memory: 40Gi}
           limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
