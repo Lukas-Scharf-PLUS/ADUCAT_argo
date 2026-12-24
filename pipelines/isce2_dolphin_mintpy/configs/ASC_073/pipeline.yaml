@@ -1,11 +1,20 @@
 # isce2-dolphin-mintpy config for the Argo pipeline: Vienna, ascending track 73.
+# Written for the 2019-01-04 ... 2026-04-29 time series; the dates are workflow
+# parameters (start_date, end_date), see the README.
 #
 # Processing settings: those of the current best full-scene product, the 5-year
-# server run 2020-01-06 ... 2024-12-28 (ADUCAT/isce2-dolphin-mintpy/results/
-# S1_073_ASC_full_mintpy/reference, = sweep 4 full_reference, base config
-# pipeline_infra_full.yaml; reasons in configs/sweep_decision_log.md).
-# Only the paths and the CPU/memory settings differ: they are fitted to the pods of
-# this workflow and do not change the results. Those lines say what the server used.
+# server run of ascending track 73, 2020-01-06 ... 2024-12-28 (ADUCAT/isce2-dolphin-mintpy/
+# results/S1_073_ASC_full_mintpy/reference, = sweep 4 full_reference, base config
+# pipeline_infra_full.yaml; reasons in configs/sweep_decision_log.md). They were tuned
+# on track 73 and are the same for all four tracks (ASC_073, ASC_146, DES_022, DES_124),
+# so the tracks can be compared and combined. The four files differ only in this header,
+# paths.slc_dir and the swath comment.
+# Differences from the server run:
+# - interferogram_network.max_bandwidth 4 instead of 6: 4 instead of 6 interferograms
+#   per date, which changes the results a little.
+# - aoi.buffer_m 50 instead of 200: only a narrower margin around the AOI.
+# - the paths and the CPU/memory settings: they are fitted to the pods of this
+#   workflow and do not change the results. Those lines say what the server used.
 #
 # Every path is a path inside the containers. The workflow loads the inputs to
 # these paths and all steps share the volume mounted at /work.
@@ -34,7 +43,10 @@ aoi:
   # Same area as the dolphin bounds of the compass-dolphin pipeline
   # [south, north, west, east]. ISCE2 processes all bursts overlapping it.
   bbox: [48.1162927662246176, 48.3251054142921816, 16.1792116578268050, 16.5896908084970605]
-  buffer_m: 200
+  # Margin around bbox in metres. 50 m is more than the phase-linking window (half window
+  # 3 rows x ~14 m = 42 m in azimuth, 7 columns x ~4 m = 28 m in range), so pixels at the
+  # edge of the AOI still get a full window. (Server: 200 m.)
+  buffer_m: 50
 
 water_mask:
   # Same water mask as the compass-dolphin pipeline (1 = land, 0 = water).
@@ -48,7 +60,8 @@ water_mask:
 
 isce:
   reference_date: null           # null: first date of the stack
-  swaths: null                   # null: the swaths whose footprints cover the AOI
+  # null: the swaths whose footprints cover the AOI (track 73: IW1 and IW2).
+  swaths: null
   polarization: vv
   coregistration: NESD
   esd_coherence_threshold: 0.85
@@ -74,7 +87,7 @@ dolphin:
   ps_options:
     amp_dispersion_threshold: 0.25
   phase_linking:
-    ministack_size: 15
+    ministack_size: 20           # as in the server run
     half_window: {x: 7, y: 3}
     shp_method: glrt
     mask_input_ps: true
@@ -93,13 +106,21 @@ dolphin:
       ntiles: [2, 2]             # the whole of Vienna unwraps faster in tiles
   timeseries_options:
     method: L1
+    # Blocks of the time-series inversion solved at once (dolphin's default: 4). Each
+    # block holds all interferograms of its 256 x 256 pixels. In the 5-year run of track
+    # 22 (834 interferograms, 4 blocks) the end of dolphin, most likely this inversion,
+    # peaked at about 22 GB; 2019-01 ... 2026-04 has about 1,400. 2 blocks halve
+    # that part. The results do not change, the inversion only takes a bit longer.
+    num_parallel_blocks: 2
   worker_settings:
     threads_per_worker: 15       # CPU request of the dolphin step (server: 8)
     gpu_enabled: false
     n_parallel_bursts: 1
     # Results do not depend on the block size (bit-identical in the memory test).
-    # Memory estimate (ministack_size 15: up to 15 + 10 compressed = 25 SLCs per ministack,
-    # for 5 years as for 2019-2026): about 20 GB with 512 x 512, about 8 GB with 256 x 256.
+    # Memory estimate (ministack_size 20: up to 20 + 10 compressed = 30 SLCs per ministack
+    # for 2019-2026, 29 for 5 years): about 24 GB with 512 x 512, about 10 GB with 256 x 256.
+    # With ministacks of 15 (estimate 20 GB) the 5-year Argo run of track 22 peaked at
+    # 25.7 GB in phase linking, so expect about 30 GB here; the pod has 40 Gi.
     block_shape:
       - 512
       - 512

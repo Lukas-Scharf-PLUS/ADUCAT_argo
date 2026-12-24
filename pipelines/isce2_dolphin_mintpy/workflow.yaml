@@ -58,10 +58,14 @@ spec:
       # stacks are less of a problem here than in the compass-dolphin pipeline.
       - name: platforms
         value: all
+      # 2019-01-04 ... 2026-04-29: the period of the 2019-2026 runs of the four Vienna
+      # tracks (about 345 dates). An end date in the last ~3 weeks gets restituted
+      # orbits (precise ones come about 3 weeks after a date), and MintPy's ERA5 step
+      # can fail for dates of the last ~5 days.
       - name: start_date
-        value: "2019-01-01"
+        value: "2019-01-04"
       - name: end_date
-        value: "2026-11-01"          
+        value: "2026-04-29"
       - name: slc_bbox
         value: 16.18 48.11 16.59 48.33 # WEST SOUTH EAST NORTH, covers the AOI in the config
       # "bursts": only the bursts covering slc_bbox (Vienna IW1+IW2: ~1.2 GB per date
@@ -549,9 +553,15 @@ spec:
             exec python -m isce_dolphin_mintpy run /work/input/config/pipeline.yaml --steps mintpy
         resources:
           # mintpy.compute.numWorker in the pipeline config = 14; maxMemory 30 GB fits
-          # in the 40 Gi. The pipeline itself holds the whole time series in memory twice
-          # (conversion of dolphin's time series, re-referencing): ~26 GiB for all of
-          # Vienna and 2019-2026 (378 dates x 2068 x 8821 pixels x 4 bytes) (why the request is 14 and the memory 40 Gi: see the isce step).
+          # in the 40 Gi (why the request is 14 and the memory 40 Gi: see the isce step).
+          # MintPy's own steps work in blocks. The pipeline's conversion of dolphin's
+          # time series does not: it holds the whole series twice at the same time (its
+          # array plus MintPy's copy in write2hdf5), 2 x dates x pixels x 4 bytes. For
+          # all of Vienna (2068 x 8821 pixels) that is 31 GB with 211 dates (fits) but
+          # about 50 GB with 2019-01 ... 2026-04 (about 345 dates), which does not fit 40 Gi.
+          # TODO: write the series date by date in isce2-dolphin-mintpy
+          # (mintpy_inputs.write_dolphin_timeseries, mintpy_step.reference_timeseries_to_stack_point)
+          # before running 2019-2026.
           requests: {cpu: "14", memory: 40Gi}
           limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
@@ -618,8 +628,12 @@ spec:
           - --area-name
           - "{{workflow.parameters.area_name}}"
         resources:
-          requests: {cpu: "2", memory: 16Gi}
-          limits: {cpu: "4", memory: 16Gi}
+          # A block of 256 radar rows needs about 20 bytes per point and date plus
+          # 2-3 GB. 32 Gi fits 2019-01 ... 2026-04 (about 345 dates) with blocks of up to
+          # about 4.5 million points; 16 Gi would allow only about 2 million. Like the big
+          # steps, it cannot run next to one of them (40 + 32 Gi do not fit the node).
+          requests: {cpu: "2", memory: 32Gi}
+          limits: {cpu: "4", memory: 32Gi}
         volumeMounts:
           - name: ephemeral-workdir
             mountPath: /work

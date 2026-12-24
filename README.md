@@ -29,7 +29,7 @@ aducat_argo/
 │   │   └── README.md
 │   ├── isce2_dolphin_mintpy/
 │   │   ├── workflow.yaml          the Argo workflow
-│   │   ├── configs/ASC_073/       pipeline.yaml
+│   │   ├── configs/<track>/       pipeline.yaml for ASC_073, ASC_146, DES_022, DES_124
 │   │   └── README.md
 │   ├── isce2_sarvey/
 │   │   ├── workflow.yaml          the Argo workflow

@@ -15,9 +15,11 @@ and runs from its published image:
 ```
 pipelines/isce2_dolphin_mintpy/
 ├── workflow.yaml             download -> isce -> dolphin -> mintpy -> post-processing
-├── configs/
-│   └── ASC_073/
-│       └── pipeline.yaml     pipeline config with paths inside the containers
+├── configs/                  one pipeline config per Vienna track, paths inside the containers
+│   ├── ASC_073/pipeline.yaml
+│   ├── ASC_146/pipeline.yaml
+│   ├── DES_022/pipeline.yaml
+│   └── DES_124/pipeline.yaml
 └── README.md
 ```
 
@@ -88,11 +90,11 @@ and the peak volume usage of the `isce`, `dolphin` and `mintpy` steps. It is wri
 
 1. The three images must be published on ghcr.io. Each repository's GitHub workflow
    does this on a push to `main`. Make the packages public, or give the cluster pull access.
-2. Upload the config to the bucket, at the key of `pipeline_config_key`:
+2. Upload the configs to the bucket, at the keys of `pipeline_config_key`:
 
    ```bash
    mkdir -p ~/bucket/WP5_Infrastructure_and_Underground_Safety/argo_configs/isce2_dolphin_mintpy
-   cp -r pipelines/isce2_dolphin_mintpy/configs/ASC_073 \
+   cp -r pipelines/isce2_dolphin_mintpy/configs/* \
      ~/bucket/WP5_Infrastructure_and_Underground_Safety/argo_configs/isce2_dolphin_mintpy/
    ```
 
@@ -111,7 +113,7 @@ and the peak volume usage of the `isce`, `dolphin` and `mintpy` steps. It is wri
 
 ### Submit
 
-Default test run: ascending track 73, January and February 2025, greater Vienna.
+Defaults: ascending track 73, 2019-01-04 to 2026-04-29, greater Vienna.
 
 ```bash
 argo lint pipelines/isce2_dolphin_mintpy/workflow.yaml
@@ -151,6 +153,46 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
 - `postprocess_exclude`: attribute groups or columns to leave out, separated by spaces.
   The groups are listed in the `mintpy_postprocessing` README.
 - `postprocess_all_pixels`: `true` writes every pixel, not only those in MintPy's final mask.
+
+### The four Vienna tracks (2019-2026)
+
+`configs/` has one config per Sentinel-1 track that covers all of Vienna. All four use
+the processing settings of the best track-73 run and differ only in `paths.slc_dir` and
+comments, so the tracks can be compared and combined. Per track, set three parameters
+(`pipeline_config_key` below `WP5_Infrastructure_and_Underground_Safety/argo_configs/isce2_dolphin_mintpy/`):
+
+| Track | `orbit_state` | `relative_orbit` | `pipeline_config_key` | Swaths over Vienna |
+| --- | --- | --- | --- | --- |
+| ASC 73 | `ascending` | `73` | `.../ASC_073/pipeline.yaml` | IW1, IW2 |
+| ASC 146 | `ascending` | `146` | `.../ASC_146/pipeline.yaml` | IW3 (from the orbit geometry only) |
+| DES 22 | `descending` | `22` | `.../DES_022/pipeline.yaml` | IW1 |
+| DES 124 | `descending` | `124` | `.../DES_124/pipeline.yaml` | IW2, IW3 (from the orbit geometry only) |
+
+```bash
+P=WP5_Infrastructure_and_Underground_Safety/argo_configs/isce2_dolphin_mintpy
+argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p orbit_state=descending \
+    -p relative_orbit=124 -p pipeline_config_key=$P/DES_124/pipeline.yaml -p slc_second_pass=true
+```
+
+- **Dates.** The defaults 2019-01-04 to 2026-04-29 give about 345 dates. If you move the
+  end date: precise orbits (POEORB) come about 3 weeks after a date and ERA5 about 5 days
+  after, so an end date in the last weeks gets restituted orbits, and MintPy's ERA5 step
+  can fail for the newest dates.
+- **First run of a new track.** Tracks 146 and 124 have not been processed yet, and their
+  swaths come from the orbit geometry only. Run one month first (`-p end_date=2019-01-31`).
+  Within a few hours it shows whether the bursts download, which swaths ISCE2 uses and
+  whether the AOI is covered completely.
+- **One run at a time.** Only one big step fits on the node, so a second workflow waits
+  Pending, and its 5,000 GiB volume is kept (and paid for) while it waits.
+- **What to expect for 2019-2026** (scaled from the 5-year run of track 22, 211 dates):
+  dolphin about 40 hours (most of it phase linking), MintPy about 10 hours,
+  download and ISCE2 about 1.6 times as long as for 5 years; volume about 3.9 TB (see
+  "Volume size"). In IW3 the AOI is about 20 % wider in radar pixels, so tracks 146 and
+  124 need somewhat more time, disk and memory.
+- **Before the first 2019-2026 run**, the pipeline image needs the date-by-date
+  conversion of dolphin's time series (see "Resources"); without it the mintpy step runs
+  out of memory. Runs can be submitted earlier: the mintpy step pulls the image when it
+  starts, about 3 days after the submission.
 
 ## Configuration notes
 
@@ -192,9 +234,15 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   isce.omp_threads` = 5 × 3, `dolphin.worker_settings.threads_per_worker` and
   `dolphin.unwrap_options.whirlwind_options.num_threads` = 15 (3 unwraps share them),
   `mintpy.compute.numWorker` = 14, and the memory: `dolphin_run.memory_gb` 38,
-  `mintpy.compute.maxMemory` 30. The mintpy step itself holds the whole time series in
-  memory twice (conversion of dolphin's time series, re-referencing): about 26 GiB for all
-  of Vienna and 2019-2026, which fits. If a pod still stays Pending, lower the request that the
+  `mintpy.compute.maxMemory` 30. MintPy's own steps work in blocks. The pipeline's
+  conversion of dolphin's time series does not: it holds the whole series twice at the
+  same time (its array plus MintPy's copy in `write2hdf5`), 2 x dates x pixels x 4 bytes.
+  For all of Vienna that is 31 GB with 211 dates, which fits, but about 50 GB with
+  2019-01 to 2026-04 (about 345 dates), which does not. TODO: write the series date by date in
+  isce2-dolphin-mintpy before running 2019-2026. The postprocess step requests 32 GiB
+  (2 CPUs): a block of 256 radar rows needs about 20 bytes per point and date plus 2-3 GB,
+  so 32 GiB fits 2019-01 to 2026-04 with up to about 4.5 million points per block
+  (16 GiB only about 2 million). It cannot run next to a big step either. If a pod still stays Pending, lower the request that the
   message names, or check what else runs on the node (`kubectl describe node`, sections
   "Allocatable" and "Allocated resources"). Only one big step fits on the node at a time,
   so a second workflow waits Pending until the first one's big step has finished.
@@ -226,7 +274,14 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p postprocess_all_pixe
   without it 80 % of the pod's limit), with a suggested `block_shape`. The budget does not
   limit dolphin while it runs. dolphin's memory use is logged every 60 s to
   `processed/logs/dolphin_memory.tsv` (uploaded with the logs). With this config
-  (strides 1 x 1, half window 7 x 3, 512 x 512 blocks, ministacks of 15) the estimate is
-  about 20 GB, for 5 years as for 2019-2026, because a ministack never holds more than
-  15 new plus 10 compressed SLCs; 256 x 256 blocks would need about 8 GB. (With
-  ministacks of 20 it was about 23 GB.)
+  (strides 1 x 1, half window 7 x 3, 512 x 512 blocks, ministacks of 20) the estimate is
+  about 24 GB, because a ministack never holds more than 20 new plus 10 compressed SLCs
+  (29 for 5 years, 30 for 2019-2026); 256 x 256 blocks would need about 10 GB. The
+  5-year run of track 22 with ministacks of 15 (estimate 20 GB) peaked at 25.7 GB, so
+  expect about 30 GB with 20.
+  After phase linking, dolphin's time-series inversion solves
+  `timeseries_options.num_parallel_blocks` blocks of 256 x 256 pixels at once, and each
+  block holds all interferograms. With dolphin's default of 4 the end of the 5-year run
+  (834 interferograms) peaked at about 22 GB; 2019-01 to 2026-04 has about 1,400, so
+  the configs set 2. That does not change the results. A kill there is not covered by the
+  restarts, which only help during phase linking.
