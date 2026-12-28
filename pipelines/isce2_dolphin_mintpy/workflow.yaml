@@ -487,10 +487,10 @@ spec:
         imagePullPolicy: Always
 
     # dolphin output -> MintPy inputs, network inversion, corrections, geocoding.
-    # A RETRY keeps a complete ifgramStack.h5 of the failed run (about 4.4 h of
-    # conversion for all of Vienna), and a masked-out mintpy.reference.lalo is moved
-    # to the best valid pixel within 100 m (logged, mintpy/reference_point.json),
-    # since the isce2-dolphin-mintpy image of 2026-12-28.
+    # Since the isce2-dolphin-mintpy image of 2026-12-28: a RETRY keeps a complete
+    # ifgramStack.h5 of the failed run, writing it takes about half an hour for all
+    # of Vienna instead of 4.4 h, and a masked-out mintpy.reference.lalo is moved to
+    # the best valid pixel within 100 m (logged, mintpy/reference_point.json).
     - name: mintpy
       inputs:
         artifacts:

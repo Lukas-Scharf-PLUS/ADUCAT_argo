@@ -271,9 +271,10 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p orbit_state=descendi
   `argo retry <workflow name>`) runs the failed step and the ones after it again on the
   same volume; finished steps are not repeated. The steps continue where they stopped: the
   download skips complete files, ISCE2 skips finished run files, dolphin skips finished
-  ministacks, and mintpy keeps a complete `ifgramStack.h5` (about 4.4 h of conversion for
-  all of Vienna) and an unchanged `timeseries.h5`. Do not use RESUBMIT for this, it starts
-  a new workflow on an empty volume.
+  ministacks, and mintpy keeps a complete `ifgramStack.h5` and an unchanged `timeseries.h5`.
+  Writing the stack took 4.4 h for all of Vienna until December 2026; the faster writer of
+  the image from 2026-12-28 on should need about half an hour (20 minutes on the server).
+  Do not use RESUBMIT for this, it starts a new workflow on an empty volume.
   **Config changes and RETRY.** isce, dolphin and mintpy each load `pipeline.yaml` from the
   bucket, so after a config error: fix the file in the bucket, then press RETRY. The steps
   that run again use the new file. Change only options of the failed step and the ones
