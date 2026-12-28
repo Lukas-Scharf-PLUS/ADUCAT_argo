@@ -34,8 +34,9 @@
 #                     dem/dem.tif, config/psi.yaml, egms/egms.parquet   from the bucket
 #   /work/processed/psi/   paths.work_dir of psi.yaml: stack.csv, logs/, snap/, stamps/,
 #                          pystamps_home/, results/
-#   /work/logs/       console log of every step (argo_<step>.log), peak volume use,
-#                     logs of SNAP dates that failed, storage_report.txt/.json
+#   /work/logs/       console log of every step (argo_<step>.log), resource log of every
+#                     PSI step (resources_<step>.tsv: volume, memory and CPU time per
+#                     minute), logs of SNAP dates that failed, storage_report.txt/.json
 #   /work/tmp/        TMPDIR of the PSI steps (not the container's small disk)
 #
 # Uploaded to <s3_output_prefix>/<workflow name>/: processed/psi/results (ps_points.parquet,
@@ -115,7 +116,7 @@ spec:
 
       # --- stamps step ---
       # "true": run the stamps step with --resume, so a RETRY keeps the finished pystamps
-      # steps and patches (e.g. after a step stopped at its memory limit). Set "false" to
+      # steps and patches (e.g. after the step stopped). Set "false" to
       # recompute from pystamps.start_step, e.g. after changing StaMPS parameters of a
       # step that already ran.
       - name: stamps_resume
@@ -472,8 +473,8 @@ spec:
               none: {}
       container:
         image: "{{workflow.parameters.psi_image}}"
-        # Log wrapper plus peak tracking (as in the other workflows): samples the volume
-        # usage every 60 s and keeps the maximum in $PEAK_FILE for the storage report.
+        # Log wrapper plus resource log: samples the volume usage, the memory and the CPU
+        # time of the container every 60 s into $RESOURCE_LOG for the storage report.
         # The log is appended to, so the step's retry and a RETRY keep the earlier output.
         command:
           - /usr/local/bin/_entrypoint.sh
@@ -481,21 +482,40 @@ spec:
           - -c
           - |
             set -o pipefail
-            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
-            ( max=0
-              # On kill, also stop the running sleep instead of leaving it behind.
-              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+            mkdir -p "$(dirname "$0")" "$(dirname "$RESOURCE_LOG")" "$TMPDIR"
+            # One line per minute in $RESOURCE_LOG, for the storage report: volume usage,
+            # memory of the container's processes (cgroup "anon": what an OOMKill counts),
+            # memory with the page cache, and the CPU time of the container so far.
+            sample() {
+              local cg=/sys/fs/cgroup disk anon total cpu
+              disk=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+              if [ -r $cg/cpu.stat ] && [ -r $cg/memory.stat ]; then     # cgroup v2
+                anon=$(awk '$1 == "anon" {print $2}' $cg/memory.stat)
+                total=$(cat $cg/memory.current 2>/dev/null)
+                cpu=$(awk '$1 == "usage_usec" {print $2}' $cg/cpu.stat)
+              else                                                         # cgroup v1
+                anon=$(awk '$1 == "total_rss" {print $2}' $cg/memory/memory.stat 2>/dev/null)
+                total=$(cat $cg/memory/memory.usage_in_bytes 2>/dev/null)
+                cpu=$(cat $cg/cpuacct/cpuacct.usage 2>/dev/null) && cpu=$((cpu / 1000))
+              fi
+              [ -s "$RESOURCE_LOG" ] ||
+                printf 'unix_time\tvolume_used_bytes\tprocess_memory_bytes\tmemory_with_cache_bytes\tcpu_time_usec\n' > "$RESOURCE_LOG"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$disk" "$anon" "$total" "$cpu" >> "$RESOURCE_LOG"
+            }
+            sample
+            # On kill, also stop the running sleep instead of leaving it behind.
+            ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
               while :; do
-                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
-                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
                 sleep 60 & nap=$!
                 wait "$nap"
+                sample
               done ) &
             sampler=$!
             echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
             "$@" 2>&1 | tee -a "$0"
             status=$?
             kill "$sampler" 2>/dev/null
+            sample
             # Keep the SNAP log of every date that did not finish (no "done" marker).
             for log in /work/processed/psi/snap/dates/*/snap.log; do
               [ -f "$log" ] || continue
@@ -507,8 +527,8 @@ spec:
             done
             exit "$status"
         env:
-          - name: PEAK_FILE
-            value: /work/logs/peak_snap.bytes
+          - name: RESOURCE_LOG
+            value: /work/logs/resources_snap.tsv
           - name: TMPDIR
             value: /work/tmp
         args:
@@ -559,24 +579,44 @@ spec:
           - |
             # The log wrapper of the snap step, without its SNAP part.
             set -o pipefail
-            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
-            ( max=0
-              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+            mkdir -p "$(dirname "$0")" "$(dirname "$RESOURCE_LOG")" "$TMPDIR"
+            # One line per minute in $RESOURCE_LOG, for the storage report: volume usage,
+            # memory of the container's processes (cgroup "anon": what an OOMKill counts),
+            # memory with the page cache, and the CPU time of the container so far.
+            sample() {
+              local cg=/sys/fs/cgroup disk anon total cpu
+              disk=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+              if [ -r $cg/cpu.stat ] && [ -r $cg/memory.stat ]; then     # cgroup v2
+                anon=$(awk '$1 == "anon" {print $2}' $cg/memory.stat)
+                total=$(cat $cg/memory.current 2>/dev/null)
+                cpu=$(awk '$1 == "usage_usec" {print $2}' $cg/cpu.stat)
+              else                                                         # cgroup v1
+                anon=$(awk '$1 == "total_rss" {print $2}' $cg/memory/memory.stat 2>/dev/null)
+                total=$(cat $cg/memory/memory.usage_in_bytes 2>/dev/null)
+                cpu=$(cat $cg/cpuacct/cpuacct.usage 2>/dev/null) && cpu=$((cpu / 1000))
+              fi
+              [ -s "$RESOURCE_LOG" ] ||
+                printf 'unix_time\tvolume_used_bytes\tprocess_memory_bytes\tmemory_with_cache_bytes\tcpu_time_usec\n' > "$RESOURCE_LOG"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$disk" "$anon" "$total" "$cpu" >> "$RESOURCE_LOG"
+            }
+            sample
+            # On kill, also stop the running sleep instead of leaving it behind.
+            ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
               while :; do
-                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
-                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
                 sleep 60 & nap=$!
                 wait "$nap"
+                sample
               done ) &
             sampler=$!
             echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
             "$@" 2>&1 | tee -a "$0"
             status=$?
             kill "$sampler" 2>/dev/null
+            sample
             exit "$status"
         env:
-          - name: PEAK_FILE
-            value: /work/logs/peak_prep.bytes
+          - name: RESOURCE_LOG
+            value: /work/logs/resources_prep.tsv
           - name: TMPDIR
             value: /work/tmp
         args:
@@ -596,10 +636,12 @@ spec:
             mountPath: /work
         imagePullPolicy: Always
 
-    # pystamps, StaMPS steps 1-8 (~3 h for steps 1-4 and minutes for steps 5-8 in parts
-    # in the whole-Vienna run). A step that needs more than pystamps.memory_limit_gb
-    # stops with an error that names the settings to change; RETRY then continues with
-    # the missing patches (stamps_resume).
+    # pystamps, StaMPS steps 1-8 (~5.5 h for 207 dates in the whole-Vienna run, step 3 on
+    # 4 of 16 CPUs; expected ~4-6 h for ~345 dates with all 15 CPUs of the pod). A patch that needs
+    # more than its share of pystamps.memory_limit_gb stops, and the step continues the
+    # unfinished patches by itself with fewer at once (then fewer threads). Only if one
+    # patch with one thread does not fit does it stop with an error that names the settings
+    # to change; RETRY then continues with the missing patches (stamps_resume).
     - name: stamps
       inputs:
         artifacts:
@@ -640,24 +682,44 @@ spec:
           - |
             if [ "$STAMPS_RESUME" = true ]; then set -- "$@" --resume; fi
             set -o pipefail
-            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
-            ( max=0
-              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+            mkdir -p "$(dirname "$0")" "$(dirname "$RESOURCE_LOG")" "$TMPDIR"
+            # One line per minute in $RESOURCE_LOG, for the storage report: volume usage,
+            # memory of the container's processes (cgroup "anon": what an OOMKill counts),
+            # memory with the page cache, and the CPU time of the container so far.
+            sample() {
+              local cg=/sys/fs/cgroup disk anon total cpu
+              disk=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+              if [ -r $cg/cpu.stat ] && [ -r $cg/memory.stat ]; then     # cgroup v2
+                anon=$(awk '$1 == "anon" {print $2}' $cg/memory.stat)
+                total=$(cat $cg/memory.current 2>/dev/null)
+                cpu=$(awk '$1 == "usage_usec" {print $2}' $cg/cpu.stat)
+              else                                                         # cgroup v1
+                anon=$(awk '$1 == "total_rss" {print $2}' $cg/memory/memory.stat 2>/dev/null)
+                total=$(cat $cg/memory/memory.usage_in_bytes 2>/dev/null)
+                cpu=$(cat $cg/cpuacct/cpuacct.usage 2>/dev/null) && cpu=$((cpu / 1000))
+              fi
+              [ -s "$RESOURCE_LOG" ] ||
+                printf 'unix_time\tvolume_used_bytes\tprocess_memory_bytes\tmemory_with_cache_bytes\tcpu_time_usec\n' > "$RESOURCE_LOG"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$disk" "$anon" "$total" "$cpu" >> "$RESOURCE_LOG"
+            }
+            sample
+            # On kill, also stop the running sleep instead of leaving it behind.
+            ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
               while :; do
-                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
-                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
                 sleep 60 & nap=$!
                 wait "$nap"
+                sample
               done ) &
             sampler=$!
             echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
             "$@" 2>&1 | tee -a "$0"
             status=$?
             kill "$sampler" 2>/dev/null
+            sample
             exit "$status"
         env:
-          - name: PEAK_FILE
-            value: /work/logs/peak_stamps.bytes
+          - name: RESOURCE_LOG
+            value: /work/logs/resources_stamps.tsv
           - name: TMPDIR
             value: /work/tmp
           - name: STAMPS_RESUME
@@ -673,8 +735,9 @@ spec:
           - stamps
         resources:
           # Like the snap step. pystamps.memory_limit_gb (34 GiB in psi.yaml) stays below
-          # the 40 Gi, so a step that needs too much stops with pystamps' error message
-          # instead of being OOMKilled.
+          # the 40 Gi, so a patch that needs too much stops inside pystamps instead of the
+          # pod being OOMKilled. pystamps uses the pod's CPU limit (15), not the 16 CPUs
+          # of the node it sees (pystamps.cpu_workers: 0).
           requests: {cpu: "14", memory: 40Gi}
           limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
@@ -715,24 +778,44 @@ spec:
           - |
             # The log wrapper of the snap step, without its SNAP part.
             set -o pipefail
-            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
-            ( max=0
-              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+            mkdir -p "$(dirname "$0")" "$(dirname "$RESOURCE_LOG")" "$TMPDIR"
+            # One line per minute in $RESOURCE_LOG, for the storage report: volume usage,
+            # memory of the container's processes (cgroup "anon": what an OOMKill counts),
+            # memory with the page cache, and the CPU time of the container so far.
+            sample() {
+              local cg=/sys/fs/cgroup disk anon total cpu
+              disk=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+              if [ -r $cg/cpu.stat ] && [ -r $cg/memory.stat ]; then     # cgroup v2
+                anon=$(awk '$1 == "anon" {print $2}' $cg/memory.stat)
+                total=$(cat $cg/memory.current 2>/dev/null)
+                cpu=$(awk '$1 == "usage_usec" {print $2}' $cg/cpu.stat)
+              else                                                         # cgroup v1
+                anon=$(awk '$1 == "total_rss" {print $2}' $cg/memory/memory.stat 2>/dev/null)
+                total=$(cat $cg/memory/memory.usage_in_bytes 2>/dev/null)
+                cpu=$(cat $cg/cpuacct/cpuacct.usage 2>/dev/null) && cpu=$((cpu / 1000))
+              fi
+              [ -s "$RESOURCE_LOG" ] ||
+                printf 'unix_time\tvolume_used_bytes\tprocess_memory_bytes\tmemory_with_cache_bytes\tcpu_time_usec\n' > "$RESOURCE_LOG"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$disk" "$anon" "$total" "$cpu" >> "$RESOURCE_LOG"
+            }
+            sample
+            # On kill, also stop the running sleep instead of leaving it behind.
+            ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
               while :; do
-                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
-                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
                 sleep 60 & nap=$!
                 wait "$nap"
+                sample
               done ) &
             sampler=$!
             echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
             "$@" 2>&1 | tee -a "$0"
             status=$?
             kill "$sampler" 2>/dev/null
+            sample
             exit "$status"
         env:
-          - name: PEAK_FILE
-            value: /work/logs/peak_export.bytes
+          - name: RESOURCE_LOG
+            value: /work/logs/resources_export.tsv
           - name: TMPDIR
             value: /work/tmp
         args:
@@ -781,24 +864,44 @@ spec:
           - |
             # The log wrapper of the snap step, without its SNAP part.
             set -o pipefail
-            mkdir -p "$(dirname "$0")" "$(dirname "$PEAK_FILE")" "$TMPDIR"
-            ( max=0
-              trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+            mkdir -p "$(dirname "$0")" "$(dirname "$RESOURCE_LOG")" "$TMPDIR"
+            # One line per minute in $RESOURCE_LOG, for the storage report: volume usage,
+            # memory of the container's processes (cgroup "anon": what an OOMKill counts),
+            # memory with the page cache, and the CPU time of the container so far.
+            sample() {
+              local cg=/sys/fs/cgroup disk anon total cpu
+              disk=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
+              if [ -r $cg/cpu.stat ] && [ -r $cg/memory.stat ]; then     # cgroup v2
+                anon=$(awk '$1 == "anon" {print $2}' $cg/memory.stat)
+                total=$(cat $cg/memory.current 2>/dev/null)
+                cpu=$(awk '$1 == "usage_usec" {print $2}' $cg/cpu.stat)
+              else                                                         # cgroup v1
+                anon=$(awk '$1 == "total_rss" {print $2}' $cg/memory/memory.stat 2>/dev/null)
+                total=$(cat $cg/memory/memory.usage_in_bytes 2>/dev/null)
+                cpu=$(cat $cg/cpuacct/cpuacct.usage 2>/dev/null) && cpu=$((cpu / 1000))
+              fi
+              [ -s "$RESOURCE_LOG" ] ||
+                printf 'unix_time\tvolume_used_bytes\tprocess_memory_bytes\tmemory_with_cache_bytes\tcpu_time_usec\n' > "$RESOURCE_LOG"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$disk" "$anon" "$total" "$cpu" >> "$RESOURCE_LOG"
+            }
+            sample
+            # On kill, also stop the running sleep instead of leaving it behind.
+            ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
               while :; do
-                used=$(df -B1 --output=used /work | tail -n 1 | tr -d ' ')
-                if [ "$used" -gt "$max" ]; then max=$used; echo "$max" > "$PEAK_FILE"; fi
                 sleep 60 & nap=$!
                 wait "$nap"
+                sample
               done ) &
             sampler=$!
             echo "=== $(date -u '+%Y-%m-%d %H:%M UTC') $*" | tee -a "$0"
             "$@" 2>&1 | tee -a "$0"
             status=$?
             kill "$sampler" 2>/dev/null
+            sample
             exit "$status"
         env:
-          - name: PEAK_FILE
-            value: /work/logs/peak_compare.bytes
+          - name: RESOURCE_LOG
+            value: /work/logs/resources_compare.tsv
           - name: TMPDIR
             value: /work/tmp
         args:
@@ -819,7 +922,8 @@ spec:
         imagePullPolicy: Always
 
     # Exit handler (spec.onExit): runs after the DAG, also when a step failed.
-    # Measures the disk use of every folder on the shared volume and writes
+    # Measures the disk use of every folder on the shared volume, summarises the
+    # resource logs of the PSI steps (time, peak volume and memory, CPUs used) and writes
     # logs/storage_report.txt and .json (also printed to the pod log).
     # Uses the downloader image only because it has Python, du and df.
     - name: storage-report
@@ -860,7 +964,13 @@ spec:
           # Folders of the run whose subfolders are listed as well.
           DETAILED_RUN_FOLDERS = ("snap", "stamps")
           PATCH_PREFIX = "PATCH_"  # StaMPS patches: summed into one line
-          PEAK_STEPS = ("snap", "prep", "stamps", "export")
+          # Steps with a resource log (logs/resources_<step>.tsv, written by their wrapper).
+          RESOURCE_STEPS = ("snap", "prep", "stamps", "export", "compare")
+          RESOURCE_COLUMNS = ("unix_time", "volume_used_bytes", "process_memory_bytes",
+                              "memory_with_cache_bytes", "cpu_time_usec")
+          MICROSECONDS = 1e6
+          SECONDS_PER_HOUR = 3600
+          BUSY_QUANTILE = 0.9  # "CPUs 90 %": 9 of 10 minutes used at most this many CPUs
 
 
           def disk_use(paths):
@@ -872,12 +982,53 @@ spec:
               return int(result.stdout.splitlines()[-1].split()[0]) if result.stdout else None
 
 
-          def read_peak(step):
-              """Peak volume usage recorded by a step's wrapper, or None."""
+          def read_resource_rows(step):
+              """Rows of a step's resource log as dicts of int (None for an empty field)."""
               try:
-                  return int((LOG_DIR / f"peak_{step}.bytes").read_text().strip())
-              except (OSError, ValueError):
+                  lines = (LOG_DIR / f"resources_{step}.tsv").read_text().splitlines()[1:]
+              except OSError:
+                  return []
+              rows = []
+              for line in lines:
+                  fields = (line.split("\t") + [""] * len(RESOURCE_COLUMNS))[:len(RESOURCE_COLUMNS)]
+                  try:
+                      rows.append({name: int(value) if value.strip() else None
+                                   for name, value in zip(RESOURCE_COLUMNS, fields)})
+                  except ValueError:
+                      continue  # a line cut off when the pod was killed
+              return rows
+
+
+          def summarise_resources(rows):
+              """Running time, peaks and CPUs used of one step, or None without samples.
+
+              CPUs = CPU time / wall time of each 1-minute interval. A retry starts a new
+              container whose CPU time starts at 0 again: the interval across it is left out.
+              """
+              if not rows:
                   return None
+              intervals = []
+              for before, after in zip(rows, rows[1:]):
+                  seconds = after["unix_time"] - before["unix_time"]
+                  if (before["cpu_time_usec"] is None or after["cpu_time_usec"] is None or seconds <= 0
+                          or after["cpu_time_usec"] < before["cpu_time_usec"]):
+                      continue
+                  intervals.append((seconds, (after["cpu_time_usec"] - before["cpu_time_usec"]) / MICROSECONDS))
+              busy_seconds = sum(seconds for seconds, _ in intervals)
+              rates = sorted(cpu_seconds / seconds for seconds, cpu_seconds in intervals)
+
+              def peak(name):
+                  values = [row[name] for row in rows if row[name] is not None]
+                  return max(values) if values else None
+
+              return {
+                  "hours": busy_seconds / SECONDS_PER_HOUR,
+                  "peak_volume_used_bytes": peak("volume_used_bytes"),
+                  "peak_process_memory_bytes": peak("process_memory_bytes"),
+                  "peak_memory_with_cache_bytes": peak("memory_with_cache_bytes"),
+                  "mean_cpus": sum(cpu for _, cpu in intervals) / busy_seconds if busy_seconds else None,
+                  "cpus_90_percent": rates[round(BUSY_QUANTILE * (len(rates) - 1))] if rates else None,
+              }
 
 
           def children(path):
@@ -889,6 +1040,22 @@ spec:
 
           def gb(value):
               return "-" if value is None else f"{value / BYTES_PER_GB:9.2f} GB"
+
+
+          def number(value, width, digits=1):
+              """``value`` with ``digits`` decimals, right-aligned in ``width`` characters ("-" if None)."""
+              return f"{'-':>{width}}" if value is None else f"{value:{width}.{digits}f}"
+
+
+          def resource_line(step, summary):
+              """One line of the resource table of the text report."""
+              if summary is None:
+                  return f"  {step:<9}{'-':>7}"
+              return (f"  {step:<9}{number(summary['hours'], 7)}"
+                      f"{gb(summary['peak_volume_used_bytes']):>14}"
+                      f"{gb(summary['peak_process_memory_bytes']):>14}"
+                      f"{gb(summary['peak_memory_with_cache_bytes']):>14}"
+                      f"{number(summary['mean_cpus'], 11)}{number(summary['cpus_90_percent'], 8)}")
 
 
           # (key in the JSON, label in the text report, paths, note)
@@ -913,7 +1080,7 @@ spec:
                                   f"{len(patches)} patches"))
 
           sizes = {key: disk_use(paths) for key, _, paths, _ in entries}
-          peaks = {step: read_peak(step) for step in PEAK_STEPS}
+          resources = {step: summarise_resources(read_resource_rows(step)) for step in RESOURCE_STEPS}
           volume = shutil.disk_usage(WORK)
           now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
           workflow = os.environ.get("WORKFLOW_NAME", "")
@@ -922,9 +1089,15 @@ spec:
           lines = [f"Storage report  {workflow}  status: {status}  ({now})", ""]
           for key, label, _, note in entries:
               lines.append(f"{label:<34}{gb(sizes[key])}   {note}".rstrip())
-          lines += ["", "Peak volume usage while the step ran (sampled every 60 s):"]
-          for step in PEAK_STEPS:
-              lines.append(f"  {step:<32}{gb(peaks[step])}")
+          lines += [
+              "",
+              "Resources while the step ran (sampled every 60 s; memory of the container; CPUs = CPU",
+              "time / time, mean and the most in 9 of 10 minutes; snap and stamps may use 15 CPUs",
+              "and 42.9 GB, prep 4 CPUs and 17.2 GB, export 4 CPUs and 34.4 GB):",
+              f"  {'step':<9}{'hours':>7}{'peak volume':>14}{'peak memory':>14}{'with cache':>14}"
+              f"{'CPUs mean':>11}{'90 %':>8}",
+          ]
+          lines += [resource_line(step, resources[step]) for step in RESOURCE_STEPS]
           lines += [
               "",
               f"{'volume used / size':<34}{gb(volume.used)} / {volume.total / BYTES_PER_GB:.0f} GB",
@@ -939,7 +1112,7 @@ spec:
               "status": status,
               "created_utc": now,
               "sizes_bytes": sizes,
-              "peak_volume_used_bytes": peaks,
+              "resources": resources,
               "volume_bytes": {"used": volume.used, "total": volume.total},
           }, indent=2) + "\n")
         resources:

@@ -71,7 +71,7 @@ All steps share one volume, mounted at `/work`:
 │   ├── pystamps_home/    pystamps cache                                     (not uploaded)
 │   └── results/          ps_points.parquet, EGMS comparison                 -> output artifact
 ├── tmp/                  TMPDIR of the PSI steps
-└── logs/                 argo_<step>.log, peaks, logs of failed SNAP dates, storage_report.txt/.json -> output artifact
+└── logs/                 argo_<step>.log, resources_<step>.tsv, logs of failed SNAP dates, storage_report.txt/.json -> output artifact
 ```
 
 **Inputs** are files in the artifact bucket. Their keys are the workflow parameters
@@ -98,12 +98,17 @@ is deleted. The detailed logs of the pipeline are in `processed/psi/logs/`
 commit and every tool version). The SNAP log of every date that did not finish is copied
 to `logs/snap_failed_dates/<date>.log`.
 
-**Storage report.** The exit handler writes the disk use of the inputs (with the number
-of burst zips and SAFE folders), of every folder of `processed/psi` (with the subfolders
-of `snap/` and `stamps/`, the StaMPS patches summed) and the peak volume usage of the
-`snap`, `prep`, `stamps` and `export` steps to
-`<s3_output_prefix>/<workflow name>/logs/storage_report.txt` (and `.json`). The pipeline's
-own `processed/psi/logs/storage.csv` records the run folder before and after every step.
+**Storage and resource report.** The exit handler writes the disk use of the inputs (with
+the number of burst zips and SAFE folders) and of every folder of `processed/psi` (with the
+subfolders of `snap/` and `stamps/`, the StaMPS patches summed) to
+`<s3_output_prefix>/<workflow name>/logs/storage_report.txt` (and `.json`). For each PSI
+step (`snap`, `prep`, `stamps`, `export`, `compare`) it adds the running time, the peak
+volume usage, the peak memory of the container (of its processes, the number an OOMKill
+counts, and with the page cache) and the CPUs used (CPU time / time: the mean, and the
+most in 9 of 10 minutes). These come from `logs/resources_<step>.tsv`, one line per minute
+written by the step's wrapper from the container's cgroup (volume used, memory, CPU time
+so far). A step that uses 4 of its 15 CPUs shows up there at once. The pipeline's own
+`processed/psi/logs/storage.csv` records the run folder before and after every step.
 
 ## How to run it
 
@@ -164,10 +169,12 @@ Parameters:
 1. **Smoke test**, 5 dates: `-p start_date=2020-01-01 -p end_date=2020-01-31`. Checks the
    image (SNAP, StaMPS, pystamps on the cluster) and the whole chain in 1-2 hours.
    With 5 dates the PS selection means little (PSI_pipeline README, "Whole Vienna",
-   smoke test: 70 % of all pixels pass).
+   smoke test: 70 % of all pixels pass). The resource part of the storage report shows
+   what SNAP needs per date, which does not depend on the number of dates.
 2. **2020-2024** (the default), with `egms_key`: compare with the whole-Vienna run of
    PSI_pipeline (784,378 PS, EGMS RMSE 0.54 mm/yr with the 5 m DEM).
-3. **Longer periods**, e.g. 2019-2026 (~380 dates): see "Patches and memory" below.
+3. **Longer periods**, e.g. `-p start_date=2019-01-04 -p end_date=2026-04-29` (~345
+   dates, the period of the isce2_dolphin_mintpy configs): see "Up to ~350 dates" below.
 
 ## Configuration notes
 
@@ -180,7 +187,8 @@ Parameters:
   together; check-inputs stops if they do not fit.
 - **Processing settings** are those of the whole-Vienna run of PSI_pipeline
   (`config/vienna_asc073_2020_2024_whole.yaml`; reasons in the comments of `psi.yaml`).
-  Changed for the cloud: the paths, the SNAP and pystamps resources, and the exported
+  Changed for the cloud: the paths, the SNAP and pystamps resources, 10 × 8 patches
+  instead of 8 × 5 (see "Patches and memory"), and the exported
   images are kept after `prep` (`stamps.delete_images_after_prep: false`, ~60 GB for
   2020-2024), so `prep` can be repeated without SNAP. All options: PSI_pipeline
   `config/example.yaml`.
@@ -188,22 +196,32 @@ Parameters:
   pipelines: CPU request 14, limit 15, memory 40 GiB (request = limit; the most the
   usera node allows, see the main README, `tools/memory_probe.yaml`). SNAP runs 3 dates
   at a time with 5 threads and a 6 GB heap each (`snap.parallel_pairs`, `threads`,
-  `memory`): ~27 GB, measured 18.2 GB for 2 dates. `prep` is single-threaded C++/csh
+  `memory`): ~27 GB, measured 18.2 GB for 2 dates. pystamps uses the pod's CPU limit of
+  15 (`pystamps.cpu_workers: 0`; the pod sees the node's 16 CPUs). `prep` is single-threaded C++/csh
   (4 CPUs, 16 GiB), `export` 4 CPUs and 32 GiB (peak ~10 GB for 207 dates, growing with
   the dates). If a pod stays Pending with "Insufficient cpu/memory", see the
   isce2-dolphin-mintpy README, "Resources".
 - **Patches and memory.** StaMPS splits the AOI into `range_patches × azimuth_patches`
-  patches (8 × 5) for `prep` and pystamps steps 1-4; `pystamps.parallel_patches` (4) run
-  at once in step 3. Steps 5-8 join all patches, which did not fit in memory for all of
+  patches (10 × 8) for `prep` and pystamps steps 1-4. Step 3 runs one patch per CPU at
+  once (`pystamps.parallel_patches: 0`), the other steps one patch at a time with all 15
+  CPUs as threads. Steps 5-8 join all patches, which did not fit in memory for all of
   Vienna, so `pystamps.merge_parts` (4) runs them in 4 parts along range, and `export`
   joins the parts (aligned on their shared PS). pystamps limits its own memory
   (`pystamps.memory_limit_gb: 34` of the pod's 40 GiB, split between the patches running
-  at once): a step that needs more stops with an error that names the settings to change,
-  instead of being OOMKilled. Then change `psi.yaml` (more patches before `prep`, or
-  fewer `parallel_patches`, more `merge_parts`), upload it and RETRY; with
-  `stamps_resume` the finished patches are kept. For 2019-2026 (1.8 × the
-  interferograms, ~1.8 × the memory per PS) start with 10 × 8 patches (comment in
-  `psi.yaml`); more patches only take effect if `prep` runs again.
+  at once), so a patch that needs more stops inside pystamps instead of the pod being
+  OOMKilled. The stamps step then continues the unfinished patches by itself with half as
+  many at once (twice the memory each), down to one, and then with half as many threads
+  (step 4 needs memory per thread); the log says so ("stopped at the memory limit ...
+  continuing"). Only if one patch with one thread does not fit does it stop with an error
+  that names the settings to change: then change `psi.yaml` (more patches before `prep`,
+  more `merge_parts`), upload it and RETRY; with `stamps_resume` the finished patches are
+  kept. More patches only take effect if `prep` runs again. 10 × 8 instead of the 8 × 5 of
+  the whole-Vienna run: its largest patch (148 thousand candidates) took 79 min of step 3
+  on one core with 207 dates, longer than all other patches together on 15 CPUs. The
+  patches overlap by 50 pixels, so 10 × 8 computes ~14 % more candidates, and the PS can
+  differ slightly from that run (StaMPS selects per patch). This `psi.yaml` needs a
+  psi_pipeline image from 2026-12-28 on: older images reject `parallel_patches: 0`
+  (check-inputs stops within a minute).
 - **Failed SNAP dates.** A date that fails does not stop the others: the snap step fails
   after all dates, retries once by itself, and a RETRY processes only the dates without a
   `done` marker. The SNAP log of each failed date is in `logs/snap_failed_dates/`. A date
@@ -230,6 +248,26 @@ Parameters:
   limit), export and compare minutes; plus the download (~145 GB of
   burst zips for 2020-2024, limited by CDSE). The cloud disk may be slower than the
   local SSD; the first run will tell.
+- **Up to ~350 dates** (e.g. 2019-01-04 to 2026-04-29, ~345 dates). Estimated from the
+  207-date whole-Vienna run (checked 2026-12-28, before any cloud run): SNAP's memory per
+  date does not depend on the number of dates; the memory of pystamps and of the export
+  grows with the dates (×1.7). No step should be OOMKilled:
+
+  | Step | Memory with ~345 dates | Pod limit | Time with ~345 dates |
+  | --- | --- | --- | --- |
+  | `snap` | ~27 GB (3 dates × ~9 GB) | 40 GiB | ~15-21 h (cloud disk speed unknown) |
+  | `prep` | small (single-threaded) | 16 GiB | ~25 min |
+  | `stamps` 1-2 | well below the 34 GiB of pystamps | 40 GiB | ~2.5-3.5 h (15 threads) |
+  | `stamps` 3 | the largest patches fall back to fewer at once | 40 GiB | ~1.5-2 h (15 patches at once) |
+  | `stamps` 4 | largest patch ~20 GB with 15 threads | 40 GiB | ~20-30 min |
+  | `stamps` 5-8 | ~19 GB per part (~58 kB per candidate) | 40 GiB | minutes |
+  | `export` | ~17 GB (207 dates: 10 GB) | 32 GiB | minutes |
+  | volume | ~0.85 TB | 1500 Gi | |
+
+  Before 2026-12-28 pystamps ran steps 1-2 and 4 with 4 threads and step 3 with 4 patches
+  at once, so 11 of the 15 CPUs stayed idle for ~10-15 h, and the largest patch of step 3
+  would have stopped at its 8.5 GiB share and needed a RETRY. The storage report of the
+  first run shows the real numbers per step.
 - **Images** default to `latest` with `imagePullPolicy: Always`. The PSI run records the
   image's commit (`SNAP_STAMPS_COMMIT`, set by the GitHub build) and the tool versions in
   `processed/psi/logs/versions.json`.
