@@ -47,7 +47,7 @@ All steps share one volume, mounted at `/work`:
 │   ├── orbits/           .EOF files               (download-orbits)
 │   ├── dem/              dem.tif                  (input artifact, isce step)
 │   ├── watermask/        watermask.tif            (input artifact, isce step)
-│   └── config/           pipeline.yaml            (input artifact, isce step)
+│   └── config/           pipeline.yaml            (input artifact, isce, dolphin and mintpy step)
 ├── processed/            the pipeline's work_dir
 │   ├── isce/             ISCE2 topsStack           (not uploaded, ~5 GB per date)
 │   ├── crop/             AOI windows, water fraction -> output artifact
@@ -221,6 +221,17 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p orbit_state=descendi
   MintPy option can be added there; see the isce2-dolphin-minpty README. An explicit
   `mintpy.reference.date` must be a date of the processed period. The isce step checks
   this before ISCE2 starts. Figures of every MintPy step are in `processed/mintpy/pic/`.
+- **Reference point.** MintPy only accepts a `mintpy.reference.lalo` that is reliably
+  unwrapped in every interferogram (`maskConnComp.h5`). With ~1,400 interferograms one
+  bad interferogram is enough to mask a pixel out, and which pixels pass depends on the
+  stack. Radetzkyplatz passed in the server's 2019-2026 run of track 73 (ISCE2 reference
+  date 20221004). It was masked out in the first Argo run (reference date = first date,
+  so the grid is shifted by a pixel, and other dates), and MintPy stopped after 5 hours.
+  Since the isce2-dolphin-mintpy image of 2026-12-28, the pipeline then uses the best
+  valid pixel within `reference_search_radius_m` (`mintpy` section, default 100 m). It
+  logs a warning and saves the configured and the used pixel in
+  `processed/mintpy/reference_point.json`; use that file to check that the tracks of a
+  decomposition are referenced to the same place.
 - **Resources.** isce, dolphin and mintpy may use 15 CPUs (limit 15) and request 14; they
   get 40 GiB (request = limit). The cloud machine has 16 CPUs and 64 GB, but the node's
   system pods, Argo's `wait` sidecar and other pods on the node (such as the Jupyter
@@ -260,7 +271,18 @@ argo submit pipelines/isce2_dolphin_mintpy/workflow.yaml -p orbit_state=descendi
   `argo retry <workflow name>`) runs the failed step and the ones after it again on the
   same volume; finished steps are not repeated. The steps continue where they stopped: the
   download skips complete files, ISCE2 skips finished run files, dolphin skips finished
-  ministacks. Do not use RESUBMIT for this, it starts a new workflow on an empty volume.
+  ministacks, and mintpy keeps a complete `ifgramStack.h5` (about 4.4 h of conversion for
+  all of Vienna) and an unchanged `timeseries.h5`. Do not use RESUBMIT for this, it starts
+  a new workflow on an empty volume.
+  **Config changes and RETRY.** isce, dolphin and mintpy each load `pipeline.yaml` from the
+  bucket, so after a config error: fix the file in the bucket, then press RETRY. The steps
+  that run again use the new file. Change only options of the failed step and the ones
+  after it. The aoi, isce or crop options of the stack on the volume are fixed once the isce
+  step has run. Two limits:
+  - A RETRY keeps the workflow spec it was submitted with. Workflows submitted before
+    2026-12-28 load the config only in the isce step, so a RETRY of their dolphin or mintpy
+    step still uses the volume's copy.
+  - What does change on a RETRY is the image (`:latest`, `imagePullPolicy: Always`).
   After the 3 days, or when you delete the workflow, the volume is deleted as well; the
   disk is paid for until then. The uploaded outputs stay in the bucket.
   Automatic restarts: a dolphin pod that Kubernetes kills for lack of memory (`OOMKilled`, exit

@@ -16,12 +16,19 @@
 # same volume, so finished steps are not repeated. After a success, or 3 days after
 # a failure, the volume is deleted with the workflow. A dolphin pod killed for lack
 # of memory is also restarted automatically (retryStrategy of the dolphin step).
+# isce, dolphin and mintpy each load pipeline.yaml from the bucket
+# (pipeline_config_key), so after a config error: fix the file in the bucket, then
+# RETRY. Change only options of the failed step and the ones after it: aoi, isce or
+# crop options changed after the isce step no longer match the stack on the volume.
+# A RETRY keeps the workflow spec it was submitted with, so changes to this file
+# only count for workflows submitted after them (workflows submitted before
+# 2026-12-28 load the config only in the isce step).
 #
 # All steps share one volume (ephemeral-workdir, mounted at /work):
 #
 #   /work/input/      slc/, orbits/        downloaded by the first two steps
-#                     dem/, watermask/,    loaded from the bucket as input artifacts
-#                     config/
+#                     dem/, watermask/     loaded from the bucket by the isce step
+#                     config/pipeline.yaml loaded from the bucket by isce, dolphin, mintpy
 #   /work/processed/  the pipeline's work_dir: isce/, crop/, dolphin/, mintpy/, logs/
 #   /work/final/      S1_ASC_073_IW1-IW2_VV_<first>_<last>_<area_name>.parquet
 #                     and .metadata.json (name built from the data)
@@ -397,6 +404,13 @@ spec:
         limit: "2"
         retryPolicy: OnFailure
         expression: "asInt(lastRetry.exitCode) == 137"
+      inputs:
+        artifacts:
+          # Loaded from the bucket again (not the isce step's copy on the volume), so a
+          # config fixed in the bucket counts when this step runs again (see the header).
+          - name: pipeline-config
+            path: /work/input/config/pipeline.yaml
+            s3: {key: "{{workflow.parameters.pipeline_config_key}}"}
       outputs:
         artifacts:
           - name: dolphin
@@ -473,7 +487,18 @@ spec:
         imagePullPolicy: Always
 
     # dolphin output -> MintPy inputs, network inversion, corrections, geocoding.
+    # A RETRY keeps a complete ifgramStack.h5 of the failed run (about 4.4 h of
+    # conversion for all of Vienna), and a masked-out mintpy.reference.lalo is moved
+    # to the best valid pixel within 100 m (logged, mintpy/reference_point.json),
+    # since the isce2-dolphin-mintpy image of 2026-12-28.
     - name: mintpy
+      inputs:
+        artifacts:
+          # Loaded from the bucket again (not the isce step's copy on the volume), so a
+          # config fixed in the bucket counts when this step runs again (see the header).
+          - name: pipeline-config
+            path: /work/input/config/pipeline.yaml
+            s3: {key: "{{workflow.parameters.pipeline_config_key}}"}
       outputs:
         artifacts:
           - name: mintpy
