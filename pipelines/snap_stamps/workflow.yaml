@@ -9,7 +9,7 @@
 # - download-slc: SLC_downloader in burst mode. It keeps the CDSE burst zips
 #                 (--keep_burst_zips), the input the PSI pipeline reads; the SAFE folders
 #                 it also builds are only used by the orbit download.
-# - snap:         per date (3 at a time): bursts -> SAFE (phidown), split + orbits,
+# - snap:         per date (4 at a time): bursts -> SAFE (phidown), split + orbits,
 #                 coregistration with ESD, interferogram, swath merge, subset, StaMPS
 #                 export (SNAP via sarpyx). Restartable: finished dates are skipped.
 # - prep:         StaMPS mt_prep_snap: PS candidates per patch (amplitude dispersion).
@@ -24,8 +24,13 @@
 # the ones after it again on the same volume: the snap step skips finished dates, the
 # stamps step runs with --resume (parameter stamps_resume) and keeps finished steps and
 # patches. Every step loads psi.yaml from the bucket again: after a config error, upload
-# the corrected file and RETRY. The download steps and the snap step retry once by
-# themselves (retryStrategy), e.g. after a CDSE outage or a single failed date.
+# the corrected file and RETRY. The steps also retry by themselves (retryStrategy): the
+# download steps once after a failure (e.g. a CDSE outage); snap (twice), prep, stamps and
+# export (once each) also after an error of the pod itself. In the first cloud run
+# (2026-12-28) the snap pod ended in "Error" because its wait container could not reach
+# the Kubernetes API ("connection refused"), and retryPolicy OnFailure does not retry an
+# Error. A retry repeats only unfinished work: snap skips finished dates, stamps runs with
+# --resume.
 #
 # All steps share one volume (ephemeral-workdir, mounted at /work):
 #
@@ -433,15 +438,18 @@ spec:
             mountPath: /work
         imagePullPolicy: Always
 
-    # SNAP for every date of the stack (the longest step: ~3 min per date with 3 dates
-    # at a time, estimated from the whole-Vienna run). A date that fails does not stop
-    # the others; the step then fails after all dates and its retry (or a RETRY) only
-    # processes the dates without a "done" marker. The logs of those dates are copied
-    # to /work/logs/snap_failed_dates/ (uploaded by storage-report).
+    # SNAP for every date of the stack (the longest step: ~2.5 min per date with 4 dates
+    # at a time, estimated from the first cloud run: 3 at a time took ~9.2 min per batch of
+    # 3, one date alone 8.2 min). A date that fails does not stop the others; the step then
+    # fails after all dates and its retry (or a RETRY) only processes the dates without a
+    # "done" marker. The logs of those dates are copied to /work/logs/snap_failed_dates/
+    # (uploaded by storage-report). retryPolicy Always: also after an error of the pod
+    # (see the header); the backoff gives the cluster time to recover.
     - name: snap
       retryStrategy:
-        limit: "1"
-        retryPolicy: OnFailure
+        limit: "2"
+        retryPolicy: Always
+        backoff: {duration: "2m"}
       inputs:
         artifacts:
           - name: psi-config
@@ -543,9 +551,10 @@ spec:
         resources:
           # Same as the big steps of the other workflows. The cloud machine has 16 CPUs
           # and 64 GB, but only 14 CPUs / 40 Gi can be requested
-          # (tools/memory_probe.yaml, 2026-12-22): CPU request 14, limit 15 (the 3 x 5
+          # (tools/memory_probe.yaml, 2026-12-22): CPU request 14, limit 15 (the 4 x 4
           # SNAP threads of psi.yaml may use all 15), memory request = limit = 40 Gi.
-          # SNAP needs ~27 GB for 3 dates at a time (psi.yaml, snap section).
+          # SNAP needs ~28.5 GB for 4 dates at a time (7.1 GB per date measured in the
+          # first cloud run; psi.yaml, snap section).
           requests: {cpu: "14", memory: 40Gi}
           limits: {cpu: "15", memory: 40Gi}
         volumeMounts:
@@ -554,8 +563,13 @@ spec:
         imagePullPolicy: Always
 
     # StaMPS mt_prep_snap: PS candidates per patch (13 min for the 207 dates of the
-    # whole-Vienna run; single-threaded C++ and csh, little memory).
+    # whole-Vienna run; single-threaded C++ and csh, little memory). The retry runs
+    # mt_prep_snap again from the start (minutes).
     - name: prep
+      retryStrategy:
+        limit: "1"
+        retryPolicy: Always
+        backoff: {duration: "2m"}
       inputs:
         artifacts:
           - name: psi-config
@@ -637,12 +651,18 @@ spec:
         imagePullPolicy: Always
 
     # pystamps, StaMPS steps 1-8 (~5.5 h for 207 dates in the whole-Vienna run, step 3 on
-    # 4 of 16 CPUs; expected ~4-6 h for ~345 dates with all 15 CPUs of the pod). A patch that needs
-    # more than its share of pystamps.memory_limit_gb stops, and the step continues the
-    # unfinished patches by itself with fewer at once (then fewer threads). Only if one
-    # patch with one thread does not fit does it stop with an error that names the settings
-    # to change; RETRY then continues with the missing patches (stamps_resume).
+    # 4 of 16 CPUs; expected ~2.5-4 h for ~380 dates with steps 1-3 on all 15 CPUs of the
+    # pod). A patch that needs more than its share of pystamps.memory_limit_gb stops, and
+    # the step continues the unfinished patches by itself with fewer at once (then fewer
+    # threads). Only if one patch with one thread does not fit does it stop with an error
+    # that names the settings to change; RETRY then continues with the missing patches
+    # (stamps_resume). The automatic retry also runs with --resume (if stamps_resume is
+    # "true").
     - name: stamps
+      retryStrategy:
+        limit: "1"
+        retryPolicy: Always
+        backoff: {duration: "2m"}
       inputs:
         artifacts:
           - name: psi-config
@@ -748,6 +768,10 @@ spec:
     # PS points with velocity and time series: results/ps_points.parquet (2 min, peak
     # ~10 GB for the 207 dates of the whole-Vienna run; memory grows with the dates).
     - name: export
+      retryStrategy:
+        limit: "1"
+        retryPolicy: Always
+        backoff: {duration: "2m"}
       inputs:
         artifacts:
           - name: psi-config
